@@ -18,7 +18,7 @@ import sys
 
 QML = os.path.expanduser("~/.config/panacea/ChatView.qml")
 PRISTINE = QML + ".pristine"
-VERSION = "v46"
+VERSION = "v47"
 TAG_PREFIX = "// panacea-local chat patch "
 TAG = TAG_PREFIX + VERSION
 
@@ -1218,6 +1218,22 @@ POST = [
                                 onClicked: parent.stop ? view.interrupt() : view.send() }
 '''),
     (r'''text: "Enter to send · Shift+Enter for a new line"''', r'''text: "Enter to send · Shift+Enter for a new line · / for commands"'''),
+    # Keep focus on: the island has no keyboard focus, and Wayland gives the clipboard only to
+    # the focused app, so Qt's paste comes up empty. Text then comes from wl-paste, like images.
+    (r'''            else input.paste();
+''', r'''            else if (view.sys.keepFocus) pasteText.running = true;
+            else input.paste();
+'''),
+    (r'''    Process {
+        id: pasteImage
+''', r'''    Process {
+        id: pasteText
+        command: ["wl-paste", "--no-newline", "--type", "text"]
+        stdout: StdioCollector { onStreamFinished: { if (text) { input.remove(input.selectionStart, input.selectionEnd); input.insert(input.cursorPosition, text); } } }
+    }
+    Process {
+        id: pasteImage
+'''),
 ]
 
 
