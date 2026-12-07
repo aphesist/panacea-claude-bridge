@@ -454,8 +454,11 @@ def step_of(block):
         return {"k": "text", "t": block["text"].strip()[:4000]}
     if t == "tool_use":
         name, inp = block.get("name", ""), block.get("input") or {}
-        if name in ("ToolSearch", "TodoWrite"):      # internal bookkeeping, not worth a line
+        if name in ("ToolSearch", "TodoWrite"):      # internal bookkeeping (TodoWrite becomes the plan: live["todos"])
             return None
+        if name in ("Agent", "Task"):                # a subagent: one grouped row in the chat, its steps under it
+            return {"k": "tool", "n": name, "agent": True, "t": str(inp.get("description") or inp.get("subagent_type") or "Subagent")[:200],
+                    "id": block.get("id", ""), "d": str(inp.get("prompt") or "")[:1000], "done": False}
         label = {
             "WebSearch": lambda: "Searching the web: " + str(inp.get("query", "")),
             "WebFetch": lambda: "Reading " + str(inp.get("url", "")),
@@ -467,7 +470,7 @@ def step_of(block):
             "Write": lambda: "Writing " + str(inp.get("file_path", "")),
         }.get(name, lambda: FX_LABELS.get(name.removeprefix(FX), lambda i: "")(inp) or "Using " + name)()
         # "d": what it ran, shown when the line is opened in the chat; "done" once its result is in
-        return {"k": "tool", "t": label[:300], "id": block.get("id", ""), "d": detail_of(name, inp), "done": False}
+        return {"k": "tool", "n": name, "t": label[:300], "id": block.get("id", ""), "d": detail_of(name, inp), "done": False}
     return None
 
 
@@ -612,16 +615,50 @@ def ask_claude(messages, model):
                     if not tasks and last_type == "result":
                         _idle_close(proc)   # done, and no turn came for it: let the run end
             elif ev.get("type") == "assistant":
-                RUN["turns"] = RUN.get("turns", 0) + 1
+                pid = ev.get("parent_tool_use_id")      # set: a subagent's step (grouped under its Agent row)
+                if not pid:
+                    RUN["turns"] = RUN.get("turns", 0) + 1
+                    u = (ev.get("message") or {}).get("usage") or {}
+                    if u.get("input_tokens") is not None:   # how full the context is (the chat's ring)
+                        live["ctx"] = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) \
+                            + int(u.get("cache_creation_input_tokens") or 0) + int(u.get("output_tokens") or 0)
                 for block in (ev.get("message") or {}).get("content") or []:
+                    if not pid and block.get("type") == "tool_use" and block.get("name") == "TodoWrite":
+                        # Claude's plan: the chat shows its 2-4 phases, the tool calls folded into them
+                        live["todos"] = [{"t": str(x.get("content", ""))[:200], "a": str(x.get("activeForm", ""))[:200],
+                                          "s": str(x.get("status", ""))} for x in (block.get("input") or {}).get("todos") or []
+                                         if isinstance(x, dict)][:12]
+                        write_live(live)
+                        continue
                     st = step_of(block)
                     if st:
+                        if pid:
+                            if st["k"] not in ("tool", "text"):
+                                continue                     # a subagent's thinking stays out
+                            st["p"] = pid                    # its tools and remarks: in its own row, never the thread
+                        if st["k"] == "tool":
+                            live["n"] = live.get("n", 0) + (0 if st.get("agent") else 1)
+                            live["agents"] = live.get("agents", 0) + (1 if st.get("agent") else 0)
+                        todos = live.get("todos") or []
+                        if todos:                            # the phase it belongs to: the one in progress
+                            ph = next((i for i, x in enumerate(todos) if x["s"] == "in_progress"),
+                                      min(len(todos) - 1, sum(1 for x in todos if x["s"] == "completed")))
+                            st["ph"] = ph
+                        st["ts"] = round(time.time() - live["started"], 1)
                         STEPS.append(st)
-                        del STEPS[:-60]          # in place: live["steps"] is STEPS (a long run stuttered the chat)
+                        if len(STEPS) > 60:      # in place: live["steps"] is STEPS (a long run stuttered the chat)
+                            # only old tool steps go: your messages and Claude's remarks stay, so the
+                            # chat can still show every exchange of a long turn (v52)
+                            cut = len(STEPS) - 60
+                            STEPS[:] = [x for i, x in enumerate(STEPS) if i >= cut or x.get("k") in ("you", "text", "card")][-300:]
                         write_live(live)
             elif ev.get("type") == "user":
                 content = (ev.get("message") or {}).get("content") or []
                 # a message of yours (the prompt, or one sent mid-run) echoed back: Claude has it
+                # (a subagent's prompt also comes as a user message: not one of yours)
+                if ev.get("parent_tool_use_id") and (isinstance(content, str) or not any(
+                        isinstance(b, dict) and b.get("type") == "tool_result" for b in content)):
+                    continue
                 if isinstance(content, str) or any(isinstance(b, dict) and b.get("type") == "text" for b in content):
                     with RUN_IO:
                         RUN["pending"] = max(0, RUN["pending"] - 1)
@@ -635,6 +672,8 @@ def ask_claude(messages, model):
                         for st in reversed(live["steps"]):
                             if st.get("k") == "tool" and st.get("id") == tid:
                                 st.update({"done": True, "out": result_of(block), "err": bool(block.get("is_error"))})
+                                if block.get("is_error"):
+                                    live["nerr"] = live.get("nerr", 0) + 1
                                 write_live(live)
                                 break
                     if card:
@@ -718,7 +757,11 @@ class Handler(BaseHTTPRequestHandler):
             ok = inject(with_files(text, files))
             if ok:
                 # your bubble, where it went into the run: the text, and the files as thumbnails
-                STEPS.append({"k": "you", "t": text[:4000], "f": "\n".join(files)})
+                st_you = {"k": "you", "t": text[:4000], "f": "\n".join(files)}
+                lv = RUN.get("live") or {}
+                if lv.get("started"):
+                    st_you["ts"] = round(time.time() - lv["started"], 1)   # the chat times the new stretch from here
+                STEPS.append(st_you)
                 RUN.setdefault("said", []).append(with_files(text, files))
                 if RUN.get("live"):
                     write_live(RUN["live"])
@@ -753,10 +796,14 @@ class Handler(BaseHTTPRequestHandler):
             said = "".join(f"\n\n(While Claude worked:) {t}" for t in RUN.get("said", []))
             journal_add(text_of(msgs[-1].get("content")) + said, answer,
                         [st.get("t", "") for st in STEPS if st.get("k") == "tool"])
-        if timeline and timeline[-1].get("k") == "text" and answer.strip().startswith(timeline[-1]["t"][:200]):
+        if timeline and timeline[-1].get("k") == "text" and not timeline[-1].get("p") and answer.strip().startswith(timeline[-1]["t"][:200]):
             timeline.pop()
+        # with it: the run's plan, how long it took, how many steps (the chat's summary row) and the context size
+        lv = RUN.get("live") or {}
+        run = {"todos": lv.get("todos") or [], "n": lv.get("n", 0), "nerr": lv.get("nerr", 0), "agents": lv.get("agents", 0),
+               "secs": round(time.time() - lv["started"], 1) if lv.get("started") else None, "ctx": lv.get("ctx")}
         write_live({"busy": False, "steps": [],
-                    "last": {"at": at, "answer": answer, "cards": CARDS[-8:], "timeline": timeline[-200:]}})
+                    "last": {"at": at, "answer": answer, "cards": CARDS[-8:], "timeline": timeline[-200:], "run": run}})
         self.reply(200, {"object": "chat.completion",
                          "choices": [{"index": 0, "finish_reason": "stop",
                                       "message": {"role": "assistant", "content": answer}}]})

@@ -8,6 +8,13 @@
   - Enter sends, Shift+Enter inserts a new line
   - English placeholder / empty-state text
 
+v49/v50 (the round-1 redesign): composer-first (no header; model, context ring, pictures, new chat,
+mic and send/Stop in the message box's toolbar); Claude's work as ONE live activity line with a
+shimmer (or its plan's phases, tools folded in; subagents as grouped rows) that folds into a
+"Worked 1m 20s · 10 steps" summary; tools in small cards; the chat's pictures on a shelf with a
+viewer over the thread; the / picker rich or simple and approval cards dark or white
+(Settings > Claude > Chat -> ~/.config/panacea-claude/chat-ui.json).
+
 Idempotent and all-or-nothing, like lock-patch.py: keeps ChatView.qml.pristine
 to upgrade older patch versions; if an anchor is missing (Panacea changed the
 file) nothing is written and the stock chat stays. Re-run automatically by
@@ -18,7 +25,7 @@ import sys
 
 QML = os.path.expanduser("~/.config/panacea/ChatView.qml")
 PRISTINE = QML + ".pristine"
-VERSION = "v47"
+VERSION = "v70"
 TAG_PREFIX = "// panacea-local chat patch "
 TAG = TAG_PREFIX + VERSION
 
@@ -132,6 +139,14 @@ Item {
     property bool worked: false
     property string answer: ""        // ask: "" while waiting, then allow | deny
     property bool animateIn: false
+    // v49: tools and approved actions fold into the activity line (PanaceaClaudeActivity); approval
+    // cards dark or white (Settings > Claude > Chat); pictures open in the chat's own viewer
+    property bool fold: false
+    property string cardStyle: "dark"
+    property var imageOpener: null
+    // v51: remarks too - while working they are the activity line's caption and history, not messages
+    readonly property bool folded: fold && (kind === "tool" || kind === "card" || kind === "text")
+    readonly property bool light: cardStyle === "light"
     signal chosen(string choice)
 
     property bool open: false
@@ -139,8 +154,9 @@ Item {
                                   : kind === "card" ? cardBody.length > 0 : false
     readonly property real gap: prevKind === "" ? 0 : (kind === "tool" && prevKind === "tool") ? 2 : 12
     readonly property Item shown: kind === "card" ? cardWrap : kind === "ask" ? ask : kind === "tool" ? tool : kind === "you" ? you : line
-    implicitHeight: gap + shown.height
+    implicitHeight: folded ? 0 : gap + shown.height
     height: implicitHeight
+    visible: !folded
     clip: true
     Behavior on height { enabled: st.ready; NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
     property bool ready: false
@@ -154,7 +170,7 @@ Item {
         y: st.gap
         visible: st.kind === "text"
         width: st.width
-        sys: st.sys; r: st.rInner
+        sys: st.sys; r: st.rInner; imageOpener: st.imageOpener   // v51: its pictures open in the chat too
         text: st.kind === "text" ? st.text : ""
     }
 
@@ -170,7 +186,7 @@ Item {
             width: parent.width; spacing: 6; layoutDirection: Qt.RightToLeft
             Repeater { model: st.kind === "you" && st.files.length ? st.files.split("\n") : []
                        delegate: PanaceaClaudeFile { required property var modelData
-                           sys: st.sys; path: String(modelData); r: st.rInner } }
+                           sys: st.sys; path: String(modelData); r: st.rInner; imageOpener: st.imageOpener } }
         }
         Item {
             visible: st.kind === "you" && st.text.length > 0
@@ -180,7 +196,7 @@ Item {
                 anchors.right: parent.right
                 width: Math.min(st.width * 0.82, youMetrics.advanceWidth + 30)
                 height: youText.implicitHeight + 20
-                radius: st.boxR; color: Qt.rgba(1, 1, 1, 0.1)
+                radius: st.boxR; color: st.t.bubble
                 TextMetrics { id: youMetrics; text: st.kind === "you" ? st.text : ""; font: youText.font }
                 Text { id: youText; x: 14; y: 10; width: parent.width - 28
                        text: st.kind === "you" ? st.text : ""; wrapMode: Text.Wrap
@@ -260,7 +276,7 @@ Item {
                     width: parent.width; readOnly: true; selectByMouse: true
                     wrapMode: TextEdit.WrapAnywhere; textFormat: TextEdit.PlainText
                     text: st.detail; color: st.t.fg
-                    selectionColor: st.t.pressed; selectedTextColor: st.t.fg
+                    selectionColor: st.t.on; selectedTextColor: st.t.onInk
                     font { family: st.t.font; pixelSize: st.t.tCaption }
                 }
                 TextEdit {
@@ -268,7 +284,7 @@ Item {
                     width: parent.width; readOnly: true; selectByMouse: true
                     wrapMode: TextEdit.WrapAnywhere; textFormat: TextEdit.PlainText
                     text: st.output; color: st.failed ? st.t.accentText : st.t.muted
-                    selectionColor: st.t.pressed; selectedTextColor: st.t.fg
+                    selectionColor: st.t.on; selectedTextColor: st.t.onInk
                     font { family: st.t.font; pixelSize: st.t.tCaption }
                 }
             }
@@ -296,49 +312,100 @@ Item {
         }
     }
 
-    // an approval card, in the kit: a surface, the pixel Claude, the command sunk in a scrim,
-    // Deny (secondary) and Allow (primary) pills; then, same height, what you chose
+    // v53: an approval card (the chosen design, D3 B): a compact header - small pixel Claude,
+    // "Claude wants to ...", a quiet tag ("Bash · needs sudo") - the command as plain monospace
+    // in an inset (commands in code red, 4 lines then "Show more"), why, then Deny (quiet text)
+    // and Allow once ↵ (a pill: white on the dark card, black on the white one). Enter in an
+    // empty message box allows once. Answered, the buttons give way to what you chose.
+    readonly property bool askCmd: cardTitle === "Run a command"
+    readonly property string askTag: {
+        var t = cardTitle, b = String(cardBody).trim();
+        if (t === "Run a command") return "Bash" + (/(^|[\n;&|(])\s*(sudo|doas|pkexec)\s/.test(b) ? " · needs sudo" : "");
+        if (/^(Edit|Write) a file$/.test(t)) return t.split(" ")[0] + " · " + b.slice(b.lastIndexOf("/") + 1);
+        if (t === "Edit a notebook") return "Notebook";
+        if (/browser|web page|tab\b|cookie/i.test(t)) return "Browser";
+        var m = /^Use (.*)$/.exec(t); return m ? m[1].replace(/^mcp__/, "").replace(/__/g, " · ") : "";
+    }
+    property bool askMore: false
     Rectangle {
         id: ask
         y: st.gap
         visible: st.kind === "ask"
-        width: st.width; height: Math.max(apCol.implicitHeight, apCritter.height) + 2 * st.t.s4; radius: st.t.rSurface
-        color: st.t.surface
-        PanaceaClaudeCritter { id: apCritter; x: st.t.s4; y: st.t.s4 - 2; px: 3; mood: st.answer === "" ? "asking" : "working" }
+        width: st.width; height: apCol.implicitHeight + 28; radius: st.t.rSurface
+        color: st.light ? st.t.on : st.t.surface
         Column {
-            id: apCol; x: apCritter.x + apCritter.width + st.t.s4; y: st.t.s4; width: parent.width - x - st.t.s4; spacing: st.t.s2
-            Text { width: parent.width; wrapMode: Text.Wrap; textFormat: Text.PlainText
-                   text: "Claude wants to " + st.cardTitle.toLowerCase()
-                   color: st.t.fg; font { family: st.t.font; pixelSize: st.t.tEmph; weight: Font.DemiBold } }
-            Text { visible: text.length > 0; width: parent.width; wrapMode: Text.Wrap; textFormat: Text.PlainText
-                   text: st.reason; color: st.t.soft; font { family: st.t.font; pixelSize: st.t.tLabel } }
-            Rectangle {
-                width: parent.width; height: apBody.implicitHeight + 2 * st.t.s2 + 2; radius: st.t.rSmall
-                color: st.t.scrim
-                Text { id: apBody; x: st.t.s3; y: st.t.s2 + 1; width: parent.width - 2 * st.t.s3; wrapMode: Text.WrapAnywhere
-                       textFormat: Text.PlainText; maximumLineCount: 10; elide: Text.ElideRight
-                       text: st.cardBody; color: st.t.fg; font { family: st.t.font; pixelSize: st.t.tCaption } }
-            }
+            id: apCol; x: 14; y: 14; width: parent.width - 28; spacing: 10
             Item {
-                width: parent.width; height: 28 + st.t.s1
-                Row {
-                    anchors.right: parent.right; anchors.bottom: parent.bottom; spacing: st.t.s2
+                width: parent.width; height: Math.max(apCritter.height, apHead.implicitHeight)
+                PanaceaClaudeCritter { id: apCritter; y: 2; px: 2; mood: st.answer === "" ? "asking" : "working" }
+                Column {
+                    id: apHead; x: apCritter.width + 10; width: parent.width - x; spacing: 2
+                    Text { width: parent.width; wrapMode: Text.Wrap; textFormat: Text.PlainText
+                           text: "Claude wants to " + st.cardTitle.charAt(0).toLowerCase() + st.cardTitle.slice(1)
+                           color: st.light ? st.t.onInk : st.t.fg; font { family: st.t.font; pixelSize: st.t.tLabel + 1; weight: Font.DemiBold } }
+                    Text { visible: st.askTag.length > 0; width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText
+                           text: st.askTag; color: st.light ? Qt.rgba(0, 0, 0, 0.5) : st.t.muted
+                           font { family: st.t.font; pixelSize: st.t.tCaption } }
+                }
+            }
+            Rectangle {
+                visible: st.cardBody.length > 0
+                width: parent.width; height: apBody.height + 16 + (apMore.visible ? apMore.height + 2 : 0); radius: st.t.rSmall + 2
+                color: st.light ? Qt.rgba(0, 0, 0, 0.07) : st.t.scrim
+                Text { id: apBody; x: 12; y: 8; width: parent.width - 24; wrapMode: Text.WrapAnywhere
+                       textFormat: Text.PlainText; maximumLineCount: st.askMore ? 40 : 4; elide: Text.ElideRight
+                       text: st.cardBody
+                       color: st.askCmd ? (st.light ? "#c4141b" : st.t.accentText) : (st.light ? st.t.onInk : st.t.fg)
+                       font { family: st.t.font; pixelSize: st.t.tCaption + 1 } }
+                Text { id: apMore; x: 12; y: apBody.y + apBody.height + 2
+                       visible: apBody.truncated || st.askMore
+                       text: st.askMore ? "Show less" : "Show more"
+                       color: apMoreMa.containsMouse ? (st.light ? st.t.onInk : st.t.fg) : (st.light ? Qt.rgba(0, 0, 0, 0.5) : st.t.muted)
+                       font { family: st.t.font; pixelSize: st.t.tCaption; underline: apMoreMa.containsMouse }
+                       MouseArea { id: apMoreMa; anchors.fill: parent; anchors.margins: -4; hoverEnabled: true
+                                   cursorShape: Qt.PointingHandCursor; onClicked: st.askMore = !st.askMore } }
+            }
+            Text { visible: text.length > 0; width: parent.width; wrapMode: Text.Wrap; textFormat: Text.PlainText
+                   text: st.reason; color: st.light ? Qt.rgba(0, 0, 0, 0.62) : st.t.soft; lineHeight: 1.1
+                   font { family: st.t.font; pixelSize: st.t.tLabel } }
+            Item {
+                width: parent.width; height: 30
+                Item {
+                    anchors.fill: parent
                     opacity: st.answer === "" ? 1 : 0; visible: opacity > 0
                     Behavior on opacity { NumberAnimation { duration: st.t.dBase } }
-                    PkButton { sys: st.sys; small: true; kind: "secondary"; text: "Deny"; width: 80
-                               enabled: st.answer === ""; onClicked: st.chosen("deny") }
-                    PkButton { sys: st.sys; small: true; kind: "primary"; text: "Allow"; width: 80
-                               enabled: st.answer === ""; onClicked: st.chosen("allow") }
+                    Rectangle {      // Deny: quiet text
+                        anchors.left: parent.left; anchors.leftMargin: -6; anchors.verticalCenter: parent.verticalCenter
+                        width: denyT.implicitWidth + 20; height: 30; radius: 15
+                        color: "transparent"   // no wash: the word darkens / whitens under the pointer
+                        Text { id: denyT; anchors.centerIn: parent; text: "Deny"
+                               color: st.light ? (denyMa.containsMouse ? st.t.onInk : Qt.rgba(0, 0, 0, 0.62)) : denyMa.containsMouse ? st.t.fg : st.t.soft
+                               font { family: st.t.font; pixelSize: st.t.tLabel; weight: denyMa.containsMouse ? Font.Bold : Font.DemiBold } }
+                        MouseArea { id: denyMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    enabled: st.answer === ""; onClicked: st.chosen("deny") }
+                    }
+                    Rectangle {      // Allow once: the pill
+                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                        width: allowRow.implicitWidth + 28; height: 30; radius: 15
+                        color: st.light ? st.t.onInk : st.t.on   // no grey press (panacea-island build 5)
+                        Row { id: allowRow; anchors.centerIn: parent; spacing: 7
+                              Text { text: "Allow once"; color: st.light ? st.t.on : st.t.onInk
+                                     font { family: st.t.font; pixelSize: st.t.tLabel; weight: Font.DemiBold } }
+                              Text { text: "↵"; color: st.light ? Qt.rgba(1, 1, 1, 0.5) : Qt.rgba(0, 0, 0, 0.45)
+                                     font { family: st.t.font; pixelSize: st.t.tLabel } } }
+                        MouseArea { id: allowMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    enabled: st.answer === ""; onClicked: st.chosen("allow") }
+                    }
                 }
                 Row {
-                    anchors.right: parent.right; anchors.bottom: parent.bottom; height: 28; spacing: st.t.s1 + 2
+                    anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; height: 28; spacing: st.t.s1 + 2
                     opacity: st.answer === "" ? 0 : 1
                     Behavior on opacity { NumberAnimation { duration: st.t.dBase } }
                     PkIcon { sys: st.sys; anchors.verticalCenter: parent.verticalCenter; size: st.t.iXs
-                             name: st.answer === "allow" ? "check" : "x"; color: st.t.muted }
+                             name: st.answer === "allow" ? "check" : "x"; color: st.light ? st.t.onSub : st.t.muted }
                     Text { anchors.verticalCenter: parent.verticalCenter
                            text: st.answer === "allow" ? "Allowed · running" : "Denied"
-                           color: st.t.muted; font { family: st.t.font; pixelSize: st.t.tLabel } }
+                           color: st.light ? st.t.onSub : st.t.muted; font { family: st.t.font; pixelSize: st.t.tLabel } }
                 }
             }
         }
@@ -362,8 +429,7 @@ Rectangle {
     readonly property string outcome: cr.card.decision === "allow" ? (cr.card.ok ? "done" : "failed")
                                     : cr.card.decision === "deny" ? "denied" : "unanswered"
     height: crRow.implicitHeight + 2 * t.s3; radius: t.rControl
-    color: hovered ? t.selected : t.surface
-    Behavior on color { ColorAnimation { duration: cr.t.dFast } }
+    color: t.surface   // no hover wash
     Row {
         id: crRow; x: cr.t.s3; y: cr.t.s3; width: parent.width - 2 * cr.t.s3; spacing: cr.t.s3 - 2
         PkIcon {
@@ -410,6 +476,7 @@ Item {
     property real r: 10
     property int size: 13
     property color fg: sys ? sys.colFg : "white"
+    property var imageOpener: null    // v49: pictures open in the chat's own viewer (ChatView.openImage)
     // what to type, paste or look for: the island's red, lifted so it reads on black
     readonly property color codeColor: "#ff7a7f"
     implicitHeight: col.implicitHeight
@@ -529,7 +596,12 @@ Item {
     function activate(link, item, x, y) {
         if (link.indexOf("copy:") === 0) md.copy(decodeURIComponent(link.slice(5)), item, x, y);
         // straight to the default app (xdg-open): the portal's route asks "Open with..." first
-        else if (link.indexOf("open:") === 0) Quickshell.execDetached(["xdg-open", md.target(link.slice(5))]);
+        else if (link.indexOf("open:") === 0) {
+            var u = md.target(link.slice(5));
+            // v49: a picture from the chat opens over the thread, the chat stays
+            if (md.imageOpener && /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(u.split("?")[0]) && md.imageOpener(u)) return;
+            Quickshell.execDetached(["xdg-open", u]);
+        }
         else Quickshell.execDetached(["xdg-open", link]);
     }
 
@@ -558,7 +630,7 @@ Item {
             textFormat: TextEdit.RichText; wrapMode: TextEdit.Wrap
             text: md.html(parent ? parent.b.h : "")
             color: md.fg
-            selectionColor: Qt.rgba(1, 1, 1, 0.25); selectedTextColor: md.fg
+            selectionColor: "#f4f4f4"; selectedTextColor: "#111111"
             font { pixelSize: md.size + (parent && parent.b.k === "h" ? Math.max(0, 4 - parent.b.lvl) * 2 : 0)
                    bold: parent ? parent.b.k === "h" : false; family: md.sys ? md.sys.fontBody : "" }
             onLinkActivated: link => md.activate(link, te, teHover.point.position.x, teHover.point.position.y)
@@ -594,7 +666,7 @@ Item {
                         textFormat: TextEdit.RichText; wrapMode: TextEdit.Wrap
                         text: md.html(li.modelData.h)
                         color: md.fg
-                        selectionColor: Qt.rgba(1, 1, 1, 0.25); selectedTextColor: md.fg
+                        selectionColor: "#f4f4f4"; selectedTextColor: "#111111"
                         font { pixelSize: md.size; family: md.sys ? md.sys.fontBody : "" }
                         onLinkActivated: link => md.activate(link, liText, liHover.point.position.x, liHover.point.position.y)
                         HoverHandler { id: liHover; cursorShape: liText.hoveredLink ? Qt.PointingHandCursor : Qt.IBeamCursor }
@@ -638,7 +710,7 @@ Item {
                 width: !mb.ready ? Math.min(parent.width, 320) : Math.min(parent.width, mb.natW, maxH * mb.natW / mb.natH)
                 height: !mb.ready ? 180 : width * mb.natH / mb.natW
                 radius: Math.max(8, md.r)
-                color: Qt.rgba(1, 1, 1, 0.05)
+                color: md.sys.pk.surface
                 Image {
                     id: pic
                     anchors.fill: parent
@@ -702,7 +774,7 @@ Item {
         Item {
             width: parent ? parent.width : 0
             height: qText.implicitHeight
-            Rectangle { width: 2; height: parent.height; radius: 1; color: Qt.rgba(1, 1, 1, 0.22) }
+            Rectangle { width: 2; height: parent.height; radius: 1; color: md.sys.pk.faint }
             TextEdit {
                 id: qText
                 x: 12; width: parent.width - 12
@@ -710,7 +782,7 @@ Item {
                 textFormat: TextEdit.RichText; wrapMode: TextEdit.Wrap
                 text: md.html(parent && parent.parent ? parent.parent.b.h : "")
                 color: md.sys ? md.sys.colMuted : "grey"
-                selectionColor: Qt.rgba(1, 1, 1, 0.25); selectedTextColor: md.fg
+                selectionColor: "#f4f4f4"; selectedTextColor: "#111111"
                 font { pixelSize: md.size; family: md.sys ? md.sys.fontBody : "" }
                 onLinkActivated: link => md.activate(link, qText, qHover.point.position.x, qHover.point.position.y)
                 HoverHandler { id: qHover; cursorShape: qText.hoveredLink ? Qt.PointingHandCursor : Qt.IBeamCursor }
@@ -722,7 +794,7 @@ Item {
         id: hrBlock
         Item {
             width: parent ? parent.width : 0; height: 9
-            Rectangle { y: 4; width: parent.width; height: 1; color: Qt.rgba(1, 1, 1, 0.12) }
+            Rectangle { y: 4; width: parent.width; height: 1; color: md.sys.pk.divider }
         }
     }
 
@@ -735,7 +807,7 @@ Item {
             width: parent ? parent.width : 0
             height: tbText.implicitHeight + 12
             radius: Math.max(8, md.r)
-            color: Qt.rgba(1, 1, 1, 0.05)
+            color: md.sys.pk.surface
             function row(cs, head) {
                 var h = "";
                 for (var c = 0; c < tb.t.head.length; c++)
@@ -754,7 +826,7 @@ Item {
                     return h + "</table>";
                 }
                 color: md.fg
-                selectionColor: Qt.rgba(1, 1, 1, 0.25); selectedTextColor: md.fg
+                selectionColor: "#f4f4f4"; selectedTextColor: "#111111"
                 font { pixelSize: md.size - 1; family: md.sys ? md.sys.fontBody : "" }
                 onLinkActivated: link => md.activate(link, tbText, tbHover.point.position.x, tbHover.point.position.y)
                 HoverHandler { id: tbHover; cursorShape: tbText.hoveredLink ? Qt.PointingHandCursor : Qt.IBeamCursor }
@@ -772,7 +844,7 @@ Item {
             width: parent ? parent.width : 0
             height: codeText.implicitHeight + 22
             radius: Math.max(8, md.r)
-            color: cbMa.containsMouse ? Qt.rgba(1, 1, 1, 0.085) : Qt.rgba(1, 1, 1, 0.05)
+            color: cbMa.containsMouse ? md.sys.pk.surfaceHover : md.sys.pk.surface
             Behavior on color { ColorAnimation { duration: 120 } }
             Text {
                 id: codeText
@@ -804,7 +876,7 @@ Item {
         id: tip
         z: 50
         width: tipText.implicitWidth + 16; height: 22; radius: 11
-        color: Qt.rgba(0.12, 0.12, 0.12, 0.96)
+        color: md.sys.pk.raised
         opacity: 0
         visible: opacity > 0
         Text { id: tipText; anchors.centerIn: parent; text: "Copied"; color: md.fg
@@ -831,11 +903,13 @@ Item {
     property string path: ""
     property bool removable: false
     property real r: 10
+    property var imageOpener: null    // v49: a picture opens in the chat's own viewer
     signal removed()
     readonly property bool image: /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(path)
     readonly property string name: path.replace(/^.*\//, "")
+    readonly property string ext: (/\.([A-Za-z0-9]{1,6})$/.exec(path) || ["", "file"])[1].toUpperCase()
     width: image ? 72 : Math.min(240, chip.implicitWidth)
-    height: image ? 72 : 34
+    height: image ? 72 : removable ? 34 : 44   // v49: in a message, a small card: the name, its type under it
 
     Item {
         visible: f.image
@@ -852,7 +926,7 @@ Item {
         Rectangle { id: imgMask; anchors.fill: parent; radius: f.r; visible: false; layer.enabled: true }
         MultiEffect { anchors.fill: parent; source: img; maskEnabled: true; maskSource: imgMask }
         Rectangle {   // until it loads (or if it can't)
-            anchors.fill: parent; radius: f.r; color: Qt.rgba(1, 1, 1, 0.06)
+            anchors.fill: parent; radius: f.r; color: f.sys.pk.surface
             visible: img.status !== Image.Ready
         }
     }
@@ -862,22 +936,26 @@ Item {
         anchors.fill: parent
         implicitWidth: chipRow.implicitWidth + 22 + (f.removable ? 18 : 0)
         radius: f.r
-        color: fileMa.containsMouse ? Qt.rgba(1, 1, 1, 0.11) : Qt.rgba(1, 1, 1, 0.07)
+        color: fileMa.containsMouse ? f.sys.pk.surfaceHover : f.sys.pk.surface
         Behavior on color { ColorAnimation { duration: 120 } }
         Row {
             id: chipRow
             x: 11; anchors.verticalCenter: parent.verticalCenter; spacing: 7
             Text { anchors.verticalCenter: parent.verticalCenter; text: String.fromCodePoint(0xF0214)
                    color: f.sys.colMuted; font { family: f.sys.fontFam; pixelSize: 13 } }
-            Text { anchors.verticalCenter: parent.verticalCenter; text: f.name
-                   width: Math.min(implicitWidth, 170); elide: Text.ElideMiddle; textFormat: Text.PlainText
-                   color: f.sys.colFg; font { pixelSize: 12; family: f.sys.fontBody } }
+            Column {
+                anchors.verticalCenter: parent.verticalCenter; spacing: 1
+                Text { text: f.name
+                       width: Math.min(implicitWidth, 170); elide: Text.ElideMiddle; textFormat: Text.PlainText
+                       color: f.sys.colFg; font { pixelSize: 12; family: f.sys.fontBody } }
+                Text { visible: !f.removable; text: f.ext; color: f.sys.colMuted; font { pixelSize: 10; family: f.sys.fontBody } }
+            }
         }
     }
     MouseArea {
         id: fileMa
         anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-        onClicked: Qt.openUrlExternally("file://" + f.path)
+        onClicked: { if (f.image && f.imageOpener && f.imageOpener("file://" + f.path)) return; Qt.openUrlExternally("file://" + f.path); }
     }
     // take it back out (message box only)
     Rectangle {
@@ -904,15 +982,15 @@ EXTRA = {
 }
 
 REPLACEMENTS = [
-    ('            id: scroll\n            Layout.fillWidth: true; Layout.fillHeight: true\n', "            id: scroll\n            Layout.fillWidth: true; Layout.fillHeight: true\n            // a slim nub along the island's own edge (3 px in from it), not a chunky bar:\n            // shows while scrolling or hovered, then fades away\n            ScrollBar.vertical: ScrollBar {\n                id: nub\n                parent: scroll\n                x: scroll.width + 15 - width - 3\n                y: scroll.topPadding; height: scroll.availableHeight\n                policy: ScrollBar.AsNeeded\n                width: hovered || pressed ? 6 : 3\n                padding: 0\n                Behavior on width { NumberAnimation { duration: 120 } }\n                background: Item {}\n                contentItem: Rectangle {\n                    implicitWidth: 3; radius: width / 2\n                    color: Qt.rgba(1, 1, 1, nub.pressed ? 0.55 : 0.32)\n                    opacity: nub.active || nub.hovered ? 1 : 0\n                    Behavior on opacity { NumberAnimation { duration: 260 } }\n                }\n            }\n"),
+    ('            id: scroll\n            Layout.fillWidth: true; Layout.fillHeight: true\n', "            id: scroll\n            Layout.fillWidth: true; Layout.fillHeight: true\n            // a slim nub along the island's own edge (3 px in from it), not a chunky bar:\n            // shows while scrolling or hovered, then fades away\n            ScrollBar.vertical: ScrollBar {\n                id: nub\n                parent: scroll\n                x: scroll.width + 15 - width - 3\n                y: scroll.topPadding; height: scroll.availableHeight\n                policy: ScrollBar.AsNeeded\n                width: hovered || pressed ? 6 : 3\n                padding: 0\n                Behavior on width { NumberAnimation { duration: 120 } }\n                background: Item {}\n                contentItem: Rectangle {\n                    implicitWidth: 3; radius: width / 2\n                    color: (nub.pressed ? view.sys.pk.muted : view.sys.pk.faint)\n                    opacity: nub.active || nub.hovered ? 1 : 0\n                    Behavior on opacity { NumberAnimation { duration: 260 } }\n                }\n            }\n"),
     ('    ColumnLayout {\n        anchors.fill: parent\n        spacing: 10\n', "    ColumnLayout {\n        anchors.fill: parent\n        // the island gives a page 20 px below it but 15 px at the sides; the message\n        // box sits 15 px from the bottom too, so its corners run parallel to the island's\n        anchors.bottomMargin: -8\n        spacing: 10\n"),
     # the message box: concentric corners, no outline, line icons
-    ('            radius: height / 2\n            color: Qt.rgba(1, 1, 1, 0.07)\n            border.width: 1\n            border.color: input.activeFocus ? Qt.rgba(1, 1, 1, 0.25) : Qt.rgba(1, 1, 1, 0.07)\n', '            // concentric with the island: its corner radius minus the 15 px the content sits inside it.\n            // No outline; focus only lifts the fill a touch.\n            radius: view.boxR\n            color: input.activeFocus ? Qt.rgba(1, 1, 1, 0.075) : Qt.rgba(1, 1, 1, 0.055)\n            Behavior on color { ColorAnimation { duration: 150 } }\n'),
-    ('                    Layout.preferredWidth: 36; Layout.preferredHeight: 36; radius: 18\n                    color: attachMouse.containsMouse ? Qt.rgba(1,1,1,0.16) : Qt.rgba(1,1,1,0.07)\n                    Glyph { anchors.centerIn: parent; glyph: String.fromCodePoint(0xF03E2); fontFam: view.sys.fontFam; size: 19; color: view.sys.colFg }\n', '                    Layout.preferredWidth: 36; Layout.preferredHeight: 36; radius: view.rInner\n                    color: attachMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.08) : "transparent"\n                    Behavior on color { ColorAnimation { duration: 150 } }\n                    PanaceaClaudeIcon { anchors.centerIn: parent; width: 18; height: 18; kind: "attach"\n                                        tint: attachMouse.containsMouse ? view.sys.colFg : view.sys.colMuted }\n'),
+    ('            radius: height / 2\n            color: Qt.rgba(1, 1, 1, 0.07)\n            border.width: 1\n            border.color: input.activeFocus ? Qt.rgba(1, 1, 1, 0.25) : Qt.rgba(1, 1, 1, 0.07)\n', '            // concentric with the island: its corner radius minus the 15 px the content sits inside it.\n            // No outline; focus only lifts the fill a touch.\n            radius: view.boxR\n            color: input.activeFocus ? view.sys.pk.surfaceHover : view.sys.pk.surface\n            Behavior on color { ColorAnimation { duration: 150 } }\n'),
+    ('                    Layout.preferredWidth: 36; Layout.preferredHeight: 36; radius: 18\n                    color: attachMouse.containsMouse ? Qt.rgba(1,1,1,0.16) : Qt.rgba(1,1,1,0.07)\n                    Glyph { anchors.centerIn: parent; glyph: String.fromCodePoint(0xF03E2); fontFam: view.sys.fontFam; size: 19; color: view.sys.colFg }\n', '                    Layout.preferredWidth: 36; Layout.preferredHeight: 36; radius: view.rInner\n                    color: attachMouse.containsMouse ? view.sys.pk.hover : "transparent"\n                    Behavior on color { ColorAnimation { duration: 150 } }\n                    PanaceaClaudeIcon { anchors.centerIn: parent; width: 18; height: 18; kind: "attach"\n                                        tint: attachMouse.containsMouse ? view.sys.colFg : view.sys.colMuted }\n'),
     ('                    Layout.preferredWidth: 36; Layout.preferredHeight: 36; radius: 18\n                    color: !view.busy && (input.text.trim().length || view.attachments.length) ? view.sys.colFg : Qt.rgba(1,1,1,0.09)\n                    Text { anchors.centerIn: parent; text: "↑"; color: !view.busy && (input.text.trim().length || view.attachments.length) ? view.sys.colBg : view.sys.colMuted; font { pixelSize: 21; bold: true } }\n', '                    readonly property bool ready: !view.busy && (input.text.trim().length || view.attachments.length) > 0\n                    Layout.preferredWidth: 36; Layout.preferredHeight: 36; radius: view.rInner\n                    color: ready ? view.sys.colFg : Qt.rgba(1, 1, 1, 0.06)\n                    Behavior on color { ColorAnimation { duration: 150 } }\n                    PanaceaClaudeIcon { anchors.centerIn: parent; width: 18; height: 18; kind: "send"\n                                        tint: parent.ready ? view.sys.colBg : view.sys.colMuted }\n'),
     # the message box shares the left/right edges of the header, messages and cards
     ('            Layout.leftMargin: 8; Layout.rightMargin: 8\n', '            Layout.leftMargin: -3; Layout.rightMargin: -3   // 12 px from the island, like the bottom\n'),
-    ("width: scroll.availableWidth; spacing: 10", "width: scroll.availableWidth; spacing: 16"),
+    ("width: scroll.availableWidth; spacing: 10", "width: scroll.availableWidth; spacing: 22"),   # v51: more air between messages
     ("""                Repeater {
                     model: view.sys.islandChatMessages
                     delegate: Rectangle {
@@ -1083,26 +1161,63 @@ POST = [
         return false;
     }
     property string pickDismissed: ""
-    readonly property string pickQuery: { var m = /^\/(\S*)$/.exec(input.text); return m ? m[1].toLowerCase() : "\u0000"; }
+    // the "/word" being typed at the cursor, anywhere in the message (start, or after a space)
+    readonly property var pickToken: {
+        var before = input.text.slice(0, input.cursorPosition);
+        var m = /(^|\s)\/([\w:.-]*)$/.exec(before);
+        return m ? { start: before.length - m[2].length - 1, q: m[2].toLowerCase() } : null;
+    }
+    readonly property string pickQuery: view.pickToken ? view.pickToken.q : "\u0000"
+    // every command: the plain-worded ones above first, then all of Claude Code's (skills too)
+    readonly property var allCommands: {
+        var have = view.commands.map(function (c) { return c.name; });
+        var out = view.palette.filter(function (c) { return c.local || have.indexOf(c.name) >= 0; });
+        var seen = out.map(function (c) { return c.name; });
+        for (var i = 0; i < view.commands.length; i++) {
+            var c = view.commands[i];
+            if (seen.indexOf(c.name) < 0) { out.push({ name: c.name, description: c.description || "", argumentHint: c.argumentHint || "" }); seen.push(c.name); }
+        }
+        return out;
+    }
     readonly property var picks: {
         if (view.pickQuery === "\u0000" || input.text === view.pickDismissed) return [];
-        var have = view.commands.map(function (c) { return c.name; });
-        var all = view.palette.filter(function (c) { return c.local || have.indexOf(c.name) >= 0; });
-        var q = view.pickQuery;          // the letters typed after "/": names that start with them
-        return all.filter(function (c) { return String(c.name).toLowerCase().indexOf(q) === 0; });
+        var q = view.pickQuery;          // names that start with what's typed, then names containing it
+        var a = [], b = [];
+        for (var i = 0; i < view.allCommands.length; i++) {
+            var n = String(view.allCommands[i].name).toLowerCase(), k = n.indexOf(q);
+            if (k === 0) a.push(view.allCommands[i]); else if (k > 0) b.push(view.allCommands[i]);
+        }
+        return a.concat(b).slice(0, 12);
+    }
+    // a known /command in the middle of a message: moved to the front (Claude Code only runs it
+    // there), the rest of the message as what it works on
+    function hoistCommand(msg) {
+        if (msg.charAt(0) === "/") return msg;
+        var names = view.allCommands.map(function (c) { return String(c.name).toLowerCase(); });
+        var re = /(^|\s)\/([\w:.-]+)(?=\s|$|[,.;!?])/g, m;
+        while ((m = re.exec(msg)) !== null) {
+            if (names.indexOf(m[2].toLowerCase()) < 0) continue;
+            var rest = (msg.slice(0, m.index) + m[1] + msg.slice(m.index + m[0].length)).replace(/\s{2,}/g, " ").trim();
+            return "/" + m[2] + (rest ? " " + rest : "");
+        }
+        return msg;
     }
     property int pickIndex: 0
     onPicksChanged: pickIndex = 0
     readonly property bool pickerShown: picks.length > 0
     function complete(run) {
         var c = view.picks[view.pickIndex]; if (!c) return;
-        if (run && !c.argumentHint) { input.text = "/" + c.name; view.send(); return; }
-        input.text = "/" + c.name + " "; input.cursorPosition = input.length;
+        var t = view.pickToken; if (!t) return;
+        var head = input.text.slice(0, t.start), tail = input.text.slice(input.cursorPosition);
+        if (run && !c.argumentHint && !head.trim() && !tail.trim()) { input.text = "/" + c.name; view.send(); return; }
+        input.text = head + "/" + c.name + " " + tail.replace(/^\s+/, "");
+        input.cursorPosition = head.length + c.name.length + 2;
     }
 '''),
     # sending: local commands first; while Claude works, text goes to the queue
     (r'''        if ((!msg && !attachments.length) || busy) return;
 ''', r'''        if (msg.charAt(0) === "/" && view.localCommand(msg)) { input.text = ""; return; }
+        if (msg.charAt(0) !== "/") { var hoisted = view.hoistCommand(msg); if (hoisted !== msg) { input.text = hoisted; msg = hoisted; } }
         if (busy && msg) { view.enqueue(msg); input.text = ""; return; }
         if ((!msg && !attachments.length) || busy) return;
 '''),
@@ -1170,7 +1285,7 @@ POST = [
             visible: view.service === "chat" && view.queue.length > 0
             Layout.preferredHeight: 48
             radius: view.boxR
-            color: Qt.rgba(1, 1, 1, 0.055)
+            color: view.sys.pk.surface
             RowLayout {
                 anchors.fill: parent; anchors.leftMargin: 14; anchors.rightMargin: 7; spacing: 6
                 Column {
@@ -1183,13 +1298,13 @@ POST = [
                 }
                 Rectangle {
                     Layout.preferredWidth: 82; Layout.preferredHeight: 32; radius: view.rInner
-                    color: nowMa.pressed ? Qt.rgba(1, 1, 1, 0.8) : view.sys.colFg
+                    color: nowMa.pressed ? Qt.darker(view.sys.pk.on, 1.12) : view.sys.colFg
                     Text { anchors.centerIn: parent; text: "Send now"; color: view.sys.colBg; font { pixelSize: 12; bold: true; family: view.sys.fontBody } }
                     MouseArea { id: nowMa; anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.interrupt() }
                 }
                 Rectangle {
                     Layout.preferredWidth: 32; Layout.preferredHeight: 32; radius: view.rInner
-                    color: dropMa.containsMouse ? Qt.rgba(1, 1, 1, 0.12) : Qt.rgba(1, 1, 1, 0.06)
+                    color: dropMa.containsMouse ? view.sys.pk.controlHover : view.sys.pk.control
                     Text { anchors.centerIn: parent; text: "×"; color: view.sys.colMuted; font.pixelSize: 16 }
                     MouseArea { id: dropMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: view.queue = [] }
                 }
@@ -1334,6 +1449,37 @@ UX2 = [
 """, """        view.restoreQueue();  // and what you'd queued
         if (!view.syncedLen) view.rebuildMsgs();   // """ + TAG + """: the page's window on the chat
 """),
+    # v58: the draft (text + attachments) survives shell reloads and restarts: draft.json
+    ("""    property bool leaving: false
+""", """    property bool leaving: false
+    // """ + TAG + """: what you're writing outlives the shell (reload, restart, crash)
+    FileView { id: draftStore; path: Quickshell.env("HOME") + "/.local/state/panacea-claude/draft.json"
+               blockLoading: true; printErrors: false }
+    property bool draftLoaded: false
+    function restoreDraft() {
+        try {
+            var d = JSON.parse(draftStore.text());
+            if (d && typeof d.text === "string" && d.text && !input.text) { input.text = d.text; input.cursorPosition = input.length; }
+            if (d && Array.isArray(d.attachments) && d.attachments.length && !view.attachments.length) view.attachments = d.attachments;
+        } catch (e) {}
+        view.draftLoaded = true;
+    }
+    function saveDraft() {
+        if (!view.draftLoaded) return;
+        draftStore.setText(JSON.stringify({ text: input.text, attachments: view.attachments }));
+    }
+    Timer { id: draftT; interval: 300; onTriggered: view.saveDraft() }
+    Connections { target: input; function onTextChanged() { draftT.restart(); } }
+    onAttachmentsChanged: draftT.restart()
+"""),
+    ("""        view.takePending();
+        Qt.callLater(function () { input.forceActiveFocus();""", """        view.restoreDraft();   // """ + TAG + """
+        view.takePending();
+        Qt.callLater(function () { input.forceActiveFocus();"""),
+    ("""        view.leaving = true;
+""", """        view.leaving = true;
+        view.saveDraft();   // """ + TAG + """
+"""),
     ("""                Repeater {
                     model: view.sys.islandChatMessages
                     delegate: Column {
@@ -1350,7 +1496,7 @@ UX2 = [
                     Rectangle {
                         anchors.centerIn: parent
                         width: earlierText.implicitWidth + 26; height: 28; radius: 14
-                        color: earlierMa.containsMouse ? Qt.rgba(1, 1, 1, 0.1) : Qt.rgba(1, 1, 1, 0.05)
+                        color: earlierMa.containsMouse ? view.sys.pk.surfaceHover : view.sys.pk.surface
                         Behavior on color { ColorAnimation { duration: 120 } }
                         Text { id: earlierText; anchors.centerIn: parent
                                text: "Show earlier · " + view.shownFrom
@@ -1399,7 +1545,7 @@ UX2 = [
                                 anchors.right: parent.right
                                 width: message.width + 28; height: message.implicitHeight + 20
                                 radius: view.boxR
-                                color: Qt.rgba(1, 1, 1, 0.1)
+                                color: view.sys.pk.bubble
                                 Text { id: message; x: 14; y: 10
                                        width: Math.min(implicitWidth, msgItem.width * 0.78 - 28)
                                        text: msgItem.mine ? msgBody.content : ""; color: view.sys.colFg; wrapMode: Text.Wrap
@@ -1417,7 +1563,7 @@ UX2 = [
                                 width: copyRow.implicitWidth + 16; height: 22; radius: 11
                                 x: msgItem.mine ? bubble.x - width - 6 : -4
                                 y: msgItem.mine ? (bubble.height - height) / 2 : reply.height + 4
-                                color: copyMa.containsMouse ? Qt.rgba(1, 1, 1, 0.1) : "transparent"
+                                color: copyMa.containsMouse ? view.sys.pk.hover : "transparent"
                                 opacity: msgHover.hovered || msgBody.copied ? 1 : 0
                                 visible: opacity > 0
                                 Behavior on opacity { NumberAnimation { duration: 140 } }
@@ -1495,7 +1641,7 @@ UX3 = [
      '                    readonly property bool rec: view.voxHere && view.sys.voxState === "listening"\n'
      '                    readonly property bool wait: view.voxHere && view.sys.voxState === "transcribing"\n'
      '                    Layout.preferredWidth: 36; Layout.preferredHeight: 36; radius: view.rInner\n'
-     '                    color: rec ? (micMa.containsMouse ? Qt.rgba(1, 1, 1, 0.85) : view.sys.pk.on)\n'
+     '                    color: rec ? (micMa.containsMouse ? Qt.darker(view.sys.pk.on, 1.08) : view.sys.pk.on)\n'
      '                               : (micMa.containsMouse ? view.sys.pk.hover : "transparent")\n'
      '                    Behavior on color { ColorAnimation { duration: view.sys.pk.dFast } }\n'
      '                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 18\n'
@@ -1548,6 +1694,673 @@ UX4 = [
      '                }\n'
      '                // ' + TAG + ': older messages, a page at a time\n'),
 ]
+
+
+# ==== v60: corners and insets (panacea-island ui/DESIGN.md, "Corners and insets") ====
+# The shell now gives every page one inset (pk.inset, 12) on the sides and the bottom, so the chat's
+# own -3 / -8 compensations go (they pulled the boxes out to 12 from the old 15 / 20). Radii come
+# from the kit: surfaces (composer, bubbles, cards, picker, shelf) rSurface = 26 - 12 = 14, controls
+# 6 px inside them rControl = 8; the model menu is a 14 surface with its rows at 6 px, r 8.
+# (old, new, count): count = how many times the anchor must occur (all are replaced)
+UX8 = [
+    ("        // the island gives a page 20 px below it but 15 px at the sides; the message\n"
+     "        // box sits 15 px from the bottom too, so its corners run parallel to the island's\n"
+     "        anchors.bottomMargin: -8\n",
+     "        // the island gives the page one inset (pk.inset, 12) on the sides and the bottom: the boxes\n"
+     "        // sit right on it, so their corners (rSurface) run parallel to the island's\n", 1),
+    ("            Layout.leftMargin: -3; Layout.rightMargin: -3   // 12 px from the island, like the bottom\n",
+     "            // 12 px from the island (the page's inset), like the bottom\n", 1),
+    ("            Layout.leftMargin: -3; Layout.rightMargin: -3\n", "", 3),
+    ("    readonly property real boxR: Math.max(14, islandR - 6)\n    readonly property real rInner: Math.max(8, boxR - 6)\n",
+     "    readonly property real boxR: sys.pk.rSurface     // " + TAG + ": a surface one inset inside the island (14)\n"
+     "    readonly property real rInner: sys.pk.rControl   // a control 6 px inside it: rNested(14) = 8\n", 1),
+    ("        width: 220; height: menuCol.implicitHeight + 12\n        radius: view.rInner\n",
+     "        width: 220; height: menuCol.implicitHeight + 12\n        radius: view.boxR\n", 1),
+    ("width: menuCol.width; height: 40; radius: Math.max(6, view.rInner - 6)\n",
+     "width: menuCol.width; height: 40; radius: view.rInner\n", 1),
+    ("width: parent.width; height: eventText.implicitHeight + 20; radius: 12\n",
+     "width: parent.width; height: eventText.implicitHeight + 20; radius: view.boxR\n", 1),
+]
+# ==== v60 (end) ====
+
+
+# ==== v61: G2 corners for the chat's surfaces (PkSquircle: the clothoid corner, ui/DESIGN.md) ====
+# The composer, the bubbles, the /command card, the queue box, the model menu, the picker, the
+# shelf and the approval card draw the kit's G2 corner instead of a circular one. Buttons in the
+# queue box are pills (h / 2); a box nested in the approval card is rControl (8). Tool cards keep
+# Rectangle: they grow and shrink every frame inside the list (DESIGN.md: plain there).
+UX9 = [
+    ("        Rectangle {\n            id: composer\n", "        PkSquircle {   // " + TAG + ": G2\n            id: composer\n", 1),
+    ("                            Rectangle {\n                                id: bubble\n", "                            PkSquircle {\n                                id: bubble\n", 1),
+    ("                            Rectangle {   // v49: a /command's reply: a card, the command as its caption\n",
+     "                            PkSquircle {   // v49: a /command's reply: a card, the command as its caption (v61: G2)\n", 1),
+    ("        Rectangle {\n            Layout.fillWidth: true\n            visible: view.service === \"chat\" && view.queue.length > 0\n",
+     "        PkSquircle {\n            Layout.fillWidth: true\n            visible: view.service === \"chat\" && view.queue.length > 0\n", 1),
+    ("Layout.preferredWidth: 82; Layout.preferredHeight: 32; radius: view.rInner\n", "Layout.preferredWidth: 82; Layout.preferredHeight: 32; radius: height / 2\n", 1),
+    ("Layout.preferredWidth: 32; Layout.preferredHeight: 32; radius: view.rInner\n", "Layout.preferredWidth: 32; Layout.preferredHeight: 32; radius: height / 2\n", 1),
+    ("    Rectangle {\n        id: modelMenuBox\n", "    PkSquircle {\n        id: modelMenuBox\n", 1),
+]
+# the helper types' text (written as files): (dict, name, old, new, count)
+V61_HELPERS = [
+    ("V49", "PanaceaClaudePicker.qml", "\nRectangle {\n", "\nPkSquircle {   // v61: G2\n", 1),
+    ("V49", "PanaceaClaudePicker.qml", "                    anchors.fill: parent; radius: 14\n", "                    anchors.fill: parent; radius: pk.t.rControl   // v61: a row 6 px inside the picker\n", 1),
+    ("V49", "PanaceaClaudePicker.qml", "                    width: richList.width; height: 30; radius: 15\n", "                    width: richList.width; height: 30; radius: pk.t.rControl\n", 1),
+    ("V49", "PanaceaClaudeShelf.qml", "\nRectangle {\n    id: sf\n", "\nPkSquircle {   // v61: G2\n    id: sf\n", 1),
+    ("V49", "PanaceaClaudeBlock.qml", "        Rectangle {\n            id: bubble\n", "        PkSquircle {\n            id: bubble\n", 1),
+    ("EXTRA", "PanaceaClaudeStep.qml", "            Rectangle {\n                id: youBubble\n", "            PkSquircle {\n                id: youBubble\n", 1),
+    ("EXTRA", "PanaceaClaudeStep.qml", "    Rectangle {\n        id: ask\n", "    PkSquircle {   // v61: G2\n        id: ask\n", 1),
+    ("EXTRA", "PanaceaClaudeStep.qml", "(apMore.visible ? apMore.height + 2 : 0); radius: st.t.rSmall + 2\n", "(apMore.visible ? apMore.height + 2 : 0); radius: st.t.rControl\n", 1),
+]
+def apply_v61_helpers():
+    for d, name, old, new, n in V61_HELPERS:
+        tbl = V49_EXTRA if d == "V49" else EXTRA
+        if tbl[name].count(old) != n:
+            print(f"chat-patch: v61 helper anchor not found in {name}: {old[:50]!r} - untouched", file=sys.stderr)
+            return False
+        tbl[name] = tbl[name].replace(old, new)
+    return True
+# ==== v61 (end) ====
+
+
+# ==== v62: the composer's toolbar (round 2 composer.png, panacea-island ui/DESIGN.md) ====
+# The model is plain text "Opus ⌄" with a hover veil (no grey pill inside the grey box); its menu is
+# the kit's pop-up (PkMenuSelect look: raised, a check in a lead column, the current model lying on
+# the button). Every toolbar glyph is a Fluent icon at 18 px in a 32 px hit area: outline in soft ink
+# at rest, filled / thickened and white on hover. The white send circle is the only filled control.
+# Look only: the toolbar's behaviour, the model logic and the menu's state (view.modelMenu) stay.
+TB_BTN = "                    Layout.preferredWidth: 32; Layout.preferredHeight: 32; radius: 16   " + TAG + ": 18 px glyph, 32 px hit area\n"
+UX10 = [
+    # dictation's x
+    ("""                    Layout.preferredWidth: 34; Layout.preferredHeight: 34; radius: 17
+                    color: voxDropMa.containsMouse ? view.sys.pk.hover : "transparent"
+                    Behavior on color { ColorAnimation { duration: view.sys.pk.dFast } }
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 18; name: "x"
+                             color: voxDropMa.containsMouse ? view.sys.pk.fg : view.sys.pk.muted }
+""", TB_BTN + """                    color: voxDropMa.containsMouse ? view.sys.pk.hover : "transparent"
+                    Behavior on color { ColorAnimation { duration: view.sys.pk.dFast } }
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 18; name: "x"; active: voxDropMa.containsMouse
+                             color: voxDropMa.containsMouse ? view.sys.pk.fg : view.sys.pk.soft }
+""", 1),
+    # files (+)
+    ("""                    Layout.preferredWidth: 34; Layout.preferredHeight: 34; radius: 17
+                    color: attachMouse.containsMouse ? view.sys.pk.hover : "transparent"
+                    Behavior on color { ColorAnimation { duration: 150 } }
+                    PanaceaClaudeIcon { anchors.centerIn: parent; width: 18; height: 18; kind: "attach"
+                                        tint: attachMouse.containsMouse ? view.sys.colFg : view.sys.colMuted }
+""", TB_BTN + """                    color: attachMouse.containsMouse ? view.sys.pk.hover : "transparent"
+                    Behavior on color { ColorAnimation { duration: 150 } }
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 18; name: "plus"; active: attachMouse.containsMouse
+                             color: attachMouse.containsMouse ? view.sys.pk.fg : view.sys.pk.soft }
+""", 1),
+    # the model: plain text + chevron, a veil on hover / while the menu is open
+    ("""                Rectangle {   // the model: a pill, a click opens the menu above it
+                    id: modelPill
+                    visible: !view.voxHere   // v55
+                    Layout.preferredWidth: modelRow.implicitWidth + 22; Layout.preferredHeight: 28; radius: 14
+                    color: view.modelMenu ? view.sys.pk.selected : modelMa.containsMouse ? view.sys.pk.surface : view.sys.pk.surfaceLow
+                    Behavior on color { ColorAnimation { duration: view.sys.pk.dFast } }
+                    Row {
+                        id: modelRow; anchors.centerIn: parent; spacing: 5
+                        Text { anchors.verticalCenter: parent.verticalCenter; text: view.modelName
+                               color: modelMa.containsMouse || view.modelMenu ? view.sys.colFg : view.sys.pk.soft
+                               font { family: view.sys.fontBody; pixelSize: 12; bold: true } }
+                        PkIcon { anchors.verticalCenter: parent.verticalCenter; sys: view.sys; name: view.modelMenu ? "caret-up" : "caret-down"; size: 11
+                                 color: view.sys.pk.muted }
+                    }
+""", """                Rectangle {   // the model: plain text "Opus ⌄", no pill in the box (""" + TAG[3:] + """), a click opens the menu over it
+                    id: modelPill
+                    visible: !view.voxHere   // v55
+                    Layout.preferredWidth: modelRow.implicitWidth + 16; Layout.preferredHeight: 30; radius: view.sys.pk.rControl
+                    color: view.modelMenu ? view.sys.pk.selected : modelMa.pressed ? view.sys.pk.pressed : modelMa.containsMouse ? view.sys.pk.hover : "transparent"
+                    Behavior on color { ColorAnimation { duration: view.sys.pk.dFast } }
+                    Row {
+                        id: modelRow; anchors.centerIn: parent; spacing: 4
+                        Text { anchors.verticalCenter: parent.verticalCenter; text: view.modelName
+                               color: modelMa.containsMouse || view.modelMenu ? view.sys.colFg : view.sys.pk.soft
+                               font { family: view.sys.fontBody; pixelSize: 12; bold: true } }
+                        PkIcon { anchors.verticalCenter: parent.verticalCenter; sys: view.sys; name: "caret-down"; size: 12
+                                 active: modelMa.containsMouse || view.modelMenu
+                                 color: modelMa.containsMouse || view.modelMenu ? view.sys.pk.soft : view.sys.pk.muted }
+                    }
+""", 1),
+    # the pictures (count)
+    ("""                    Layout.preferredWidth: imgRow.implicitWidth + 18; Layout.preferredHeight: 28; radius: 14
+                    color: view.shelfOpen ? view.sys.pk.selected : imgMa.containsMouse ? view.sys.pk.hover : "transparent"
+                    Behavior on color { ColorAnimation { duration: view.sys.pk.dFast } }
+                    Row {
+                        id: imgRow; anchors.centerIn: parent; spacing: 5
+                        PkIcon { anchors.verticalCenter: parent.verticalCenter; sys: view.sys; name: "images"; size: 15
+                                 color: view.shelfOpen || imgMa.containsMouse ? view.sys.colFg : view.sys.pk.muted }
+""", """                    Layout.preferredWidth: imgRow.implicitWidth + 14; Layout.preferredHeight: 32; radius: 16
+                    color: view.shelfOpen ? view.sys.pk.selected : imgMa.containsMouse ? view.sys.pk.hover : "transparent"
+                    Behavior on color { ColorAnimation { duration: view.sys.pk.dFast } }
+                    Row {
+                        id: imgRow; anchors.centerIn: parent; spacing: 5
+                        PkIcon { anchors.verticalCenter: parent.verticalCenter; sys: view.sys; name: "images"; size: 18
+                                 active: view.shelfOpen || imgMa.containsMouse
+                                 color: view.shelfOpen || imgMa.containsMouse ? view.sys.colFg : view.sys.pk.soft }
+""", 1),
+    # a new chat
+    ("""                    Layout.preferredWidth: 34; Layout.preferredHeight: 34; radius: 17
+                    color: newMouse.containsMouse && !view.busy ? view.sys.pk.hover : "transparent"
+                    opacity: view.busy ? 0.35 : 1
+                    Behavior on color { ColorAnimation { duration: 150 } }
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; name: "note-pencil"; size: 18
+                             color: newMouse.containsMouse ? view.sys.colFg : view.sys.colMuted }
+""", TB_BTN + """                    color: newMouse.containsMouse && !view.busy ? view.sys.pk.hover : "transparent"
+                    opacity: view.busy ? 0.35 : 1
+                    Behavior on color { ColorAnimation { duration: 150 } }
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; name: "note-pencil"; size: 18; active: newMouse.containsMouse
+                             color: newMouse.containsMouse ? view.sys.colFg : view.sys.pk.soft }
+""", 1),
+    # the mic
+    ("""                    Layout.preferredWidth: 34; Layout.preferredHeight: 34; radius: 17
+                    color: rec ? (micMa.containsMouse ? Qt.darker(view.sys.pk.on, 1.08) : view.sys.pk.on)
+                               : (micMa.containsMouse ? view.sys.pk.hover : "transparent")
+                    Behavior on color { ColorAnimation { duration: view.sys.pk.dFast } }
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 18
+                             name: parent.rec || parent.wait ? "check" : "microphone"   // Bold: Fill's check is a check-square
+                             color: parent.rec ? view.sys.pk.onInk : micMa.containsMouse ? view.sys.pk.fg : view.sys.pk.muted
+""", TB_BTN + """                    color: rec ? (micMa.containsMouse ? Qt.darker(view.sys.pk.on, 1.08) : view.sys.pk.on)
+                               : (micMa.containsMouse ? view.sys.pk.hover : "transparent")
+                    Behavior on color { ColorAnimation { duration: view.sys.pk.dFast } }
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 18
+                             name: parent.rec || parent.wait ? "check" : "microphone"
+                             active: parent.rec || micMa.containsMouse
+                             color: parent.rec ? view.sys.pk.onInk : micMa.containsMouse ? view.sys.pk.fg : view.sys.pk.soft
+""", 1),
+    # send: always the white circle (dimmed until there is something to send); Fluent's arrow, thick
+    ("""                    Layout.preferredWidth: 34; Layout.preferredHeight: 34; radius: 17
+                    color: ready || stop ? (stopMa.pressed ? Qt.darker(view.sys.pk.on, 1.12) : view.sys.colFg) : view.sys.pk.control
+                    Behavior on color { ColorAnimation { duration: 150 } }
+                    PanaceaClaudeIcon { anchors.centerIn: parent; width: 18; height: 18; kind: "send"; visible: !parent.stop
+                                        tint: parent.ready ? view.sys.colBg : view.sys.colMuted }
+""", """                    Layout.preferredWidth: 32; Layout.preferredHeight: 32; radius: 16   """ + TAG + """: the one filled control
+                    color: stopMa.pressed ? Qt.darker(view.sys.pk.on, 1.12) : stopMa.containsMouse && (ready || stop) ? Qt.darker(view.sys.pk.on, 1.05) : view.sys.pk.on
+                    opacity: ready || stop ? 1 : 0.4
+                    Behavior on color { ColorAnimation { duration: 150 } }
+                    Behavior on opacity { NumberAnimation { duration: 150 } }
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 18; name: "arrow-up"; active: true; visible: !parent.stop
+                             color: view.sys.pk.onInk }
+""", 1),
+    # the model menu: the kit's pop-up look, opened over the button with the current model on it
+    ("""        readonly property point at: view.modelMenu ? modelPill.mapToItem(view, 0, 0) : Qt.point(0, 0)
+        x: at.x; y: at.y - height - 8
+        width: 220; height: menuCol.implicitHeight + 12
+""", """        readonly property point at: view.modelMenu ? modelPill.mapToItem(view, 0, 0) : Qt.point(0, 0)
+        """ + TAG + """: like PkMenuSelect - the current row lies on the button, the name in line with its text
+        readonly property int cur: { var id = view.sys.cfg.aiModel || "opus"; for (var i = 0; i < view.models.length; i++) if (view.models[i].id === id) return i; return 0; }
+        x: Math.max(4, Math.min(at.x + 8 - 6 - 22, view.width - width - 4))
+        y: Math.max(4, Math.min(at.y + (modelPill.height - 40) / 2 - 6 - cur * 40, view.height - height - 4))
+        smoothing: view.sys.pk.smooth
+        width: 220; height: menuCol.implicitHeight + 12
+""", 1),
+    ("""                    width: menuCol.width; height: 40; radius: view.rInner
+                    color: mMa.containsMouse ? view.sys.pk.hover : "transparent"
+                    Column {
+                        x: 10; anchors.verticalCenter: parent.verticalCenter; spacing: 1
+                        Text { text: modelData.name; color: view.sys.colFg; font { family: view.sys.fontBody; pixelSize: 12; bold: true } }
+                        Text { text: modelData.note; color: view.sys.pk.muted; font { family: view.sys.fontBody; pixelSize: 11 } }
+                    }
+                    PkIcon { visible: parent.on; anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
+                             sys: view.sys; name: "check"; size: 14; color: view.sys.colFg }
+""", """                    width: menuCol.width; height: 40; radius: view.rInner
+                    color: mMa.pressed ? view.sys.pk.pressed : mMa.containsMouse ? view.sys.pk.selected : "transparent"
+                    PkIcon { visible: parent.on; x: 6; anchors.verticalCenter: parent.verticalCenter
+                             sys: view.sys; name: "check"; size: 14; active: true; color: view.sys.colFg }
+                    Column {
+                        x: 22; anchors.verticalCenter: parent.verticalCenter; spacing: 1
+                        Text { text: modelData.name; color: view.sys.colFg; font { family: view.sys.fontBody; pixelSize: 12; bold: parent.parent.on } }
+                        Text { text: modelData.note; color: view.sys.pk.muted; font { family: view.sys.fontBody; pixelSize: 11 } }
+                    }
+""", 1),
+]
+# ==== v62 (end) ====
+
+# ==== v63: the composer, Grok-like (owner, feedback-r4 grok-composer.png; panacea-island BUILD-SPEC) ====
+# A clean box: "+" on the left; on the right "Opus ⌄" as plain text and ONE white circle. With
+# nothing to send (no text, no files) the circle starts dictation
+# (an audio wave glyph, like Grok's voice button), with text or a file it turns into the send arrow (the glyphs cross-fade and scale); while Claude
+# works with nothing typed, Stop. Dictating keeps its row: x | wave | the white check. The pictures
+# count and "new chat" leave the box for a small header over the thread (only when there is a
+# conversation); the context ring is gone. No pill or wash behind anything: hover fills the icon
+# and whitens it, the menu's rows turn bold. Look only: the actions are the ones the box had.
+V63_TB_START = '                Rectangle {   // the model: plain text "Opus ⌄", no pill in the box'
+V63_TB_END = ("                    MouseArea { id: stopMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; enabled: parent.ready || parent.stop\n"
+              "                                onClicked: parent.stop ? view.interrupt() : view.send() }\n"
+              "                }\n")
+V63_TB = """                Item {   // v55: the spacer; while dictating, the voice wave between x and the check
+                    Layout.fillWidth: true; Layout.fillHeight: true
+                    PkVoiceWave {
+                        sys: view.sys; anchors.fill: parent; anchors.leftMargin: 6; anchors.rightMargin: 6
+                        anchors.topMargin: 7; anchors.bottomMargin: 7
+                        visible: view.voxHere
+                        listening: view.voxHere && view.sys.voxState === "listening"
+                        busy: view.voxHere && view.sys.voxState === "transcribing"
+                    }
+                }
+                Item {   // """ + TAG + """: the model, "Opus ⌄" as plain text (no pill, no wash), a click opens the menu over it
+                    id: modelPill
+                    visible: !view.voxHere   // v55
+                    Layout.preferredWidth: modelRow.implicitWidth + 16; Layout.preferredHeight: 30
+                    Row {
+                        id: modelRow; anchors.centerIn: parent; spacing: 4
+                        opacity: modelMa.pressed ? 0.6 : 1
+                        Text { anchors.verticalCenter: parent.verticalCenter; text: view.modelName
+                               color: modelMa.containsMouse || view.modelMenu ? view.sys.colFg : view.sys.pk.soft
+                               font { family: view.sys.fontBody; pixelSize: 13; bold: modelMa.containsMouse || view.modelMenu } }
+                        PkIcon { anchors.verticalCenter: parent.verticalCenter; sys: view.sys; name: "caret-down"; size: 14
+                                 active: modelMa.containsMouse || view.modelMenu
+                                 color: modelMa.containsMouse || view.modelMenu ? view.sys.colFg : view.sys.pk.soft }
+                    }
+                    MouseArea { id: modelMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: view.modelMenu = !view.modelMenu }
+                }
+                Rectangle {   // """ + TAG + """: the one white circle: mic when empty, send with something to send, Stop while Claude works, the check while dictating
+                    id: goBtn
+                    readonly property bool ready: (input.text.trim().length || view.attachments.length) > 0
+                    readonly property bool stop: view.busy && !ready && !view.voxHere
+                    readonly property bool wait: view.voxHere && view.sys.voxState === "transcribing"
+                    readonly property string mode: view.voxHere ? "check" : stop ? "stop" : ready ? "send" : "mic"
+                    Layout.preferredWidth: 32; Layout.preferredHeight: 32; radius: 16
+                    color: goMa.pressed ? Qt.darker(view.sys.pk.on, 1.12) : goMa.containsMouse ? Qt.darker(view.sys.pk.on, 1.05) : view.sys.pk.on
+                    Behavior on color { ColorAnimation { duration: view.sys.pk.dFast } }
+                    Repeater {   // the glyphs cross-fade and scale on the swap
+                        model: [{ m: "send", i: "arrow-up" }, { m: "check", i: "check" }]
+                        PkIcon {
+                            required property var modelData
+                            sys: view.sys; anchors.centerIn: parent; size: 18; name: modelData.i; active: true
+                            color: view.sys.pk.onInk
+                            readonly property bool on: goBtn.mode === modelData.m
+                            opacity: on ? (goBtn.wait ? 0.45 : 1) : 0
+                            scale: on ? 1 : 0.6
+                            Behavior on opacity { NumberAnimation { duration: view.sys.pk.dBase; easing.type: Easing.OutCubic } }
+                            Behavior on scale { NumberAnimation { duration: view.sys.pk.dBase; easing.type: Easing.OutBack } }
+                        }
+                    }
+                    Row {   // empty: an audio wave (dictation), drawn: five rounded bars
+                        anchors.centerIn: parent; spacing: 2
+                        opacity: goBtn.mode === "mic" ? 1 : 0; scale: goBtn.mode === "mic" ? 1 : 0.6
+                        Behavior on opacity { NumberAnimation { duration: view.sys.pk.dBase; easing.type: Easing.OutCubic } }
+                        Behavior on scale { NumberAnimation { duration: view.sys.pk.dBase; easing.type: Easing.OutBack } }
+                        Repeater {
+                            model: [6, 11, 15, 11, 6]
+                            Rectangle { required property int modelData; anchors.verticalCenter: parent.verticalCenter
+                                        width: 2; height: modelData; radius: 1; color: view.sys.pk.onInk }
+                        }
+                    }
+                    Rectangle { anchors.centerIn: parent; width: 11; height: 11; radius: 2.5; color: view.sys.colBg
+                                opacity: goBtn.mode === "stop" ? 1 : 0; scale: goBtn.mode === "stop" ? 1 : 0.6
+                                Behavior on opacity { NumberAnimation { duration: view.sys.pk.dBase } }
+                                Behavior on scale { NumberAnimation { duration: view.sys.pk.dBase; easing.type: Easing.OutBack } } }
+                    MouseArea { id: goMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; enabled: !goBtn.wait
+                                onClicked: goBtn.mode === "stop" ? view.interrupt() : goBtn.mode === "send" ? view.send() : view.sys.voxRun("toggle", "chat") }
+                }
+"""
+# the pictures and a new chat: a small header over the thread, only when there is a conversation
+V63_HEAD_AT = "        ScrollView {\n            id: scroll\n"
+V63_HEAD = """        Item {   // """ + TAG + """: the chat's header: its pictures and a new chat (out of the box), no pills
+            id: chatHead
+            Layout.fillWidth: true
+            readonly property bool on: view.service === "chat" && (view.sys.islandChatMessages.length > 0 || view.images.length > 0)
+            Layout.preferredHeight: on ? 26 : 0
+            visible: on
+            Row {
+                anchors.right: parent.right; anchors.rightMargin: -6; anchors.verticalCenter: parent.verticalCenter
+                spacing: 4
+                Item {   // the chat's pictures - opens the shelf
+                    visible: view.images.length > 0
+                    width: imgRow.implicitWidth + 12; height: 28
+                    Row {
+                        id: imgRow; anchors.centerIn: parent; spacing: 5
+                        opacity: imgMa.pressed ? 0.6 : 1
+                        PkIcon { anchors.verticalCenter: parent.verticalCenter; sys: view.sys; name: "images"; size: 18
+                                 active: view.shelfOpen || imgMa.containsMouse
+                                 color: view.shelfOpen || imgMa.containsMouse ? view.sys.colFg : view.sys.pk.soft }
+                        Text { anchors.verticalCenter: parent.verticalCenter; text: view.images.length
+                               color: view.shelfOpen || imgMa.containsMouse ? view.sys.colFg : view.sys.pk.soft
+                               font { family: view.sys.fontBody; pixelSize: 12; bold: view.shelfOpen } }
+                    }
+                    MouseArea { id: imgMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: { view.shelfOpen = !view.shelfOpen; if (!view.shelfOpen) view.closeViewer(); } }
+                }
+                Item {   // a new chat
+                    width: 30; height: 28
+                    opacity: view.busy ? 0.35 : newMouse.pressed ? 0.6 : 1
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; name: "note-pencil"; size: 18; active: newMouse.containsMouse
+                             color: newMouse.containsMouse ? view.sys.colFg : view.sys.pk.soft }
+                    MouseArea {
+                        id: newMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        enabled: !view.busy
+                        onClicked: { view.sys.islandChatMessages = []; view.attachments = []; view.queue = []; view.extraImages = []; view.viewIdx = -1; view.shelfOpen = false; }
+                    }
+                }
+            }
+        }
+"""
+UX11 = [
+    # the rest of the box's toolbar: no wash behind x and +
+    ("""                    color: voxDropMa.containsMouse ? view.sys.pk.hover : "transparent"
+                    Behavior on color { ColorAnimation { duration: view.sys.pk.dFast } }
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 18; name: "x"; active: voxDropMa.containsMouse""",
+     """                    color: "transparent"   """ + TAG + """: no wash
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 18; name: "x"; active: voxDropMa.containsMouse""", 1),
+    ("""                    color: attachMouse.containsMouse ? view.sys.pk.hover : "transparent"
+                    Behavior on color { ColorAnimation { duration: 150 } }
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 18; name: "plus"; active: attachMouse.containsMouse""",
+     """                    color: "transparent"   """ + TAG + """: no wash
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 20; name: "plus"; active: attachMouse.containsMouse""", 1),
+    # the model menu: no veil on the row under the pointer, its name turns bold
+    ("""                    color: mMa.pressed ? view.sys.pk.pressed : mMa.containsMouse ? view.sys.pk.selected : "transparent"
+""", """                    color: "transparent"   """ + TAG + """: no veil; the row under the pointer is bold
+""", 1),
+    ("""font { family: view.sys.fontBody; pixelSize: 12; bold: parent.parent.on } }""",
+     """font { family: view.sys.fontBody; pixelSize: 12; bold: parent.parent.on || mMa.containsMouse } }""", 1),
+    # a message's copy: no wash, the bold check once copied
+    ("""                                color: copyMa.containsMouse ? view.sys.pk.hover : "transparent"
+                                opacity: msgHover.hovered""", """                                color: "transparent"   """ + TAG + """: no wash
+                                opacity: msgHover.hovered""", 1),
+    # the box's surface: Grok-like black + hairline (composerStyle "stroke", the default for now) or
+    # the grey fill ("fill"); Settings > Claude > Chat switches it (chat-ui.json)
+    ("""adapter: JsonAdapter { id: chatUi; property string cardStyle: "dark"; property string pickerStyle: "rich" } }""",
+     """adapter: JsonAdapter { id: chatUi; property string cardStyle: "dark"; property string pickerStyle: "rich"; property string composerStyle: "stroke" } }   """ + TAG, 1),
+    ("""            color: input.activeFocus ? view.sys.pk.surfaceHover : view.sys.pk.surface
+            Behavior on color { ColorAnimation { duration: 150 } }
+            Item {
+                id: inputArea""", """            readonly property bool stroked: chatUi.composerStyle !== "fill"   """ + TAG + """: black + hairline, or the grey fill
+            color: stroked ? view.sys.colBg : input.activeFocus ? view.sys.pk.surfaceHover : view.sys.pk.surface
+            outlined: stroked
+            strokeColor: input.activeFocus ? view.sys.pk.veil(0.22) : view.sys.pk.stroke
+            Behavior on color { ColorAnimation { duration: 150 } }
+            Item {
+                id: inputArea""", 1),
+    ("""text: msgBody.copied ? "✓" : String.fromCodePoint(0xF018F)""", """text: String.fromCodePoint(msgBody.copied ? 0xF012C : 0xF018F)   """ + TAG + """: the bold check""", 1),
+]
+
+
+def apply_v63(out):
+    """-> the text with the v63 composer, or None if an anchor is missing."""
+    a = out.find(V63_TB_START)
+    b = out.find(V63_TB_END, a + 1) if a >= 0 else -1
+    if out.count(V63_TB_START) != 1 or out.count(V63_TB_END) != 1 or b < 0:
+        print("chat-patch: v63 toolbar anchors not found - untouched", file=sys.stderr)
+        return None
+    out = out[:a] + V63_TB + out[b + len(V63_TB_END):]
+    if out.count(V63_HEAD_AT) != 1:
+        print("chat-patch: v63 header anchor not found - untouched", file=sys.stderr)
+        return None
+    out = out.replace(V63_HEAD_AT, V63_HEAD + V63_HEAD_AT, 1)
+    for old, new, n in UX11:
+        if out.count(old) != n:
+            print(f"chat-patch: v63-pass anchor not found: {old[:50]!r} - untouched", file=sys.stderr)
+            return None
+        out = out.replace(old, new)
+    return out
+# ==== v63 (end) ====
+
+
+# ==== v64: build3 (owner 2026-12-06; panacea-island BUILD-SPEC) ====
+# - The composer's corners are concentric with the island: the exact parallel curve 12 px inside the
+#   island's G2 corner (PkSquircle outerInset), fill and hairline on one path (the hairline lies on the
+#   fill's own curve, half its width inside). A plain r14 G2 corner starts 1.5 x 14 from its vertex, the
+#   island's 1.5 x 26 - 12 further out, so the gap to the island used to swell at the corners.
+# - HOVER vs SELECTED: hover = the subtle wash + a heavier outline icon + white text; selected = filled
+#   + bold, no wash. The x / + / model / copy / header buttons and the model menu's rows get their hover
+#   washes back (v63 removed them).
+# - A finished reply while the chat isn't on screen: the island says so ("Panacea Claude" notification,
+#   transient: the critter card, Open / Reply; a click opens the chat). Nothing signalled it before.
+UX12 = [
+    ("""            outlined: stroked
+""", """            outlined: stroked
+            outerInset: view.sys.pk.inset   """ + TAG + """: concentric with the island (the parallel of its corner)
+""", 1),
+    ("""                    color: "transparent"   """ + TAG + """: no wash
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 18; name: "x"; active: voxDropMa.containsMouse""",
+     """                    color: voxDropMa.containsMouse ? view.sys.pk.hover : "transparent"   """ + TAG + """: hover wash
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 18; name: "x"; active: voxDropMa.containsMouse""", 1),
+    ("""                    color: "transparent"   """ + TAG + """: no wash
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 20; name: "plus"; active: attachMouse.containsMouse""",
+     """                    color: attachMouse.containsMouse ? view.sys.pk.hover : "transparent"   """ + TAG + """: hover wash
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 20; name: "plus"; active: attachMouse.containsMouse""", 1),
+    ("""                                color: "transparent"   """ + TAG + """: no wash
+                                opacity: msgHover.hovered""",
+     """                                color: copyMa.containsMouse ? view.sys.pk.hover : "transparent"   """ + TAG + """: hover wash
+                                opacity: msgHover.hovered""", 1),
+    ("""                    color: "transparent"   """ + TAG + """: no veil; the row under the pointer is bold
+""", """                    color: mMa.containsMouse ? view.sys.pk.hover : "transparent"   """ + TAG + """: hover wash; the current model: check + bold
+""", 1),
+    ("""font { family: view.sys.fontBody; pixelSize: 12; bold: parent.parent.on || mMa.containsMouse } }""",
+     """font { family: view.sys.fontBody; pixelSize: 12; bold: parent.parent.on } }""", 1),
+    ("""                    id: modelPill
+                    visible: !view.voxHere   // v55
+""", """                    id: modelPill
+                    visible: !view.voxHere   // v55
+                    PkHoverWash { sys: view.sys; radius: height / 2; hovered: modelMa.containsMouse && !view.modelMenu; pressed: modelMa.pressed }   """ + TAG + """
+""", 1),
+    ("""font { family: view.sys.fontBody; pixelSize: 13; bold: modelMa.containsMouse || view.modelMenu } }""",
+     """font { family: view.sys.fontBody; pixelSize: 13; bold: view.modelMenu } }""", 1),
+    ("""                    width: imgRow.implicitWidth + 12; height: 28
+""", """                    width: imgRow.implicitWidth + 12; height: 28
+                    PkHoverWash { sys: view.sys; radius: height / 2; hovered: imgMa.containsMouse; pressed: imgMa.pressed }   """ + TAG + """
+""", 1),
+    ("""                                 active: view.shelfOpen || imgMa.containsMouse
+""", """                                 filled: view.shelfOpen; active: imgMa.containsMouse
+""", 1),
+    ("""                    width: 30; height: 28
+                    opacity: view.busy ? 0.35 : newMouse.pressed ? 0.6 : 1
+""", """                    width: 30; height: 28
+                    opacity: view.busy ? 0.35 : newMouse.pressed ? 0.6 : 1
+                    PkHoverWash { sys: view.sys; radius: height / 2; hovered: newMouse.containsMouse && !view.busy }   """ + TAG + """
+""", 1),
+    ("""    onBusyChanged: if (!busy) { view.answered = ({}); """,
+     """    // """ + TAG + """: a finished reply while the chat isn't on screen -> the island's Claude card
+    Process { id: doneSay }
+    function sayDone() {
+        if (view.service !== "chat" || (view.sys.expanded && view.sys.page === "chat")) return;
+        var m = view.sys.islandChatMessages, last = m.length ? m[m.length - 1] : null;
+        if (!last || last.role !== "assistant") return;
+        var text = (typeof last.content === "string" ? last.content : "").replace(/```[\\s\\S]*?```/g, " ").replace(/[#*_`>|]/g, "").trim();
+        if (!text) return;
+        var lines = text.split(/\\n+/).map(function (x) { return x.trim(); }).filter(function (x) { return x; });
+        var title = lines[0], dot = title.search(/[.!?](\\s|$)/);
+        if (dot > 0 && dot < 70) title = title.slice(0, dot + 1);
+        if (title.length > 70) title = title.slice(0, 67) + "…";
+        var body = text.slice(text.indexOf(title.replace(/…$/, "")) + title.replace(/…$/, "").length).replace(/\\s+/g, " ").trim();
+        doneSay.command = ["notify-send", "--app-name", "Panacea Claude", "-h", "int:transient:1", title, body.slice(0, 240)];
+        doneSay.running = true;
+    }
+    onBusyChanged: if (!busy) { view.sayDone(); view.answered = ({}); """, 1),
+]
+
+
+def apply_v64(out):
+    for old, new, n in UX12:
+        if out.count(old) != n:
+            print(f"chat-patch: v64-pass anchor not found: {old[:50]!r} - untouched", file=sys.stderr)
+            return None
+        out = out.replace(old, new)
+    return out
+# ==== v64 (end) ====
+
+
+# ==== v65: build4 (owner 2026-12-06; panacea-island BUILD-SPEC "UNIVERSAL ISLAND SIDE RULE") ====
+# The side rule (panacea-island ui/DESIGN.md "The side rule"): nothing hugs the island side. Claude's
+# reply text, the "Reply" marker and its copy button sit on the content edge (24 from the island side
+# = pk.side inside the page) and end on w - 24; a /command card pads 12; the header's pictures / new
+# chat glyphs end on w - 24. Bubbles and the composer are surfaces: they keep reaching the 12 inset.
+UX13 = [
+    ("""                anchors.right: parent.right; anchors.rightMargin: -6; anchors.verticalCenter: parent.verticalCenter
+                spacing: 4
+""", """                anchors.right: parent.right; anchors.rightMargin: view.sys.pk.side - 6; anchors.verticalCenter: parent.verticalCenter   """ + TAG + """: glyphs end on w - 24
+                spacing: 4
+""", 1),
+    ("""                                x: msgItem.cmdReply ? 14 : 0; y: msgItem.cmdReply ? 34 : msgItem.worked ? 22 : 0
+""", """                                x: view.sys.pk.side; y: msgItem.cmdReply ? 34 : msgItem.worked ? 22 : 0   """ + TAG + """: side rule
+""", 1),
+    ("""                                Text { x: 14; y: 12; text: msgItem.cmdName;""",
+     """                                Text { x: view.sys.pk.side; y: 12; text: msgItem.cmdName;""", 1),
+    ("""                                visible: msgItem.worked && !msgItem.cmdReply
+                                spacing: 6; height: 14
+""", """                                visible: msgItem.worked && !msgItem.cmdReply
+                                x: view.sys.pk.side; spacing: 6; height: 14   """ + TAG + """
+""", 1),
+    ("""                                x: msgItem.mine ? bubble.x - width - 6 : -4
+""", """                                x: msgItem.mine ? bubble.x - width - 6 : view.sys.pk.side - 8   """ + TAG + """: its label on the content edge
+""", 1),
+]
+
+
+def apply_v65(out):
+    for old, new, n in UX13:
+        if out.count(old) != n:
+            print(f"chat-patch: v65-pass anchor not found: {old[:50]!r} - untouched", file=sys.stderr)
+            return None
+        out = out.replace(old, new)
+    return out
+# ==== v65 (end) ====
+
+
+# ==== v66: build5 (owner 2026-12-06): no grey press anywhere ====
+# A click shows no grey flash (owner video 2026-12-06: the header's pictures button flashed a grey pill
+# and dimmed to 60 % on press). Pressed = the hover look; the white circles (send / dictate / stop /
+# "now") stay white. Runs last, on the finished text.
+UX14 = [
+    ("""; hovered: imgMa.containsMouse; pressed: imgMa.pressed }""", """; hovered: imgMa.containsMouse }""", 1),
+    ("""                        opacity: imgMa.pressed ? 0.6 : 1
+""", "", 1),
+    ("""                    opacity: view.busy ? 0.35 : newMouse.pressed ? 0.6 : 1
+""", """                    opacity: view.busy ? 0.35 : 1   """ + TAG + """: no press dim
+""", 1),
+    ("""                    color: nowMa.pressed ? Qt.darker(view.sys.pk.on, 1.12) : view.sys.colFg
+""", """                    color: view.sys.colFg   """ + TAG + """: no grey press
+""", 1),
+    ("""; hovered: modelMa.containsMouse && !view.modelMenu; pressed: modelMa.pressed }""",
+     """; hovered: modelMa.containsMouse && !view.modelMenu }""", 1),
+    ("""                        opacity: modelMa.pressed ? 0.6 : 1
+""", "", 1),
+    ("""                    color: goMa.pressed ? Qt.darker(view.sys.pk.on, 1.12) : goMa.containsMouse ? Qt.darker(view.sys.pk.on, 1.05) : view.sys.pk.on
+""", """                    color: goMa.containsMouse ? Qt.darker(view.sys.pk.on, 1.05) : view.sys.pk.on   """ + TAG + """: no grey press
+""", 1),
+]
+
+
+def apply_v66(out):
+    for old, new, n in UX14:
+        if out.count(old) != n:
+            print(f"chat-patch: v66-pass anchor not found: {old[:50]!r} - untouched", file=sys.stderr)
+            return None
+        out = out.replace(old, new)
+    return out
+# ==== v66 (end) ====
+
+# ==== v67: build6 (owner 2026-12-06): the island's "asks" pill ====
+# A finished reply that ends on a question tells the island so (x-panacea-asks hint): the shell then shows
+# the critter with an arm up and the red dot, and keeps the pill until it has been seen (portal-patch v117).
+UX15 = [
+    ("""        doneSay.command = ["notify-send", "--app-name", "Panacea Claude", "-h", "int:transient:1", title, body.slice(0, 240)];
+""", """        var asks = /\\?\\s*$/.test(lines[lines.length - 1] || "");   """ + TAG + """: it asks: the island's asks pill
+        doneSay.command = ["notify-send", "--app-name", "Panacea Claude", "-h", "int:transient:1"].concat(asks ? ["-h", "string:x-panacea-asks:1"] : []).concat([title, body.slice(0, 240)]);
+""", 1),
+]
+
+
+def apply_v67(out):
+    for old, new, n in UX15:
+        if out.count(old) != n:
+            print(f"chat-patch: v67-pass anchor not found: {old[:50]!r} - untouched", file=sys.stderr)
+            return None
+        out = out.replace(old, new)
+    return out
+# ==== v67 (end) ====
+
+# ==== v68: owner 2026-12-06: notify only when a reply has really finished ====
+# The chat goes idle for a moment between steps (subagents, tool hand-backs); each blip used to send a
+# "finished" notification. Now the reply must stay idle 4 s, and the same reply is never sent twice.
+UX16 = [
+    ("""    onBusyChanged: if (!busy) { view.sayDone(); """,
+     """    property string lastSaid: ""   """ + TAG + """: the last reply the island was told about
+    Timer { id: doneT; interval: 4000; onTriggered: if (!view.busy) view.sayDone() }   """ + TAG + """: idle for real, not a blip between steps
+    Connections { target: view; function onBusyChanged() { if (view.busy) doneT.stop(); } }   """ + TAG + """
+    onBusyChanged: if (!busy) { doneT.restart(); """, 1),
+    ("""        var asks = /\\?\\s*$/.test(lines[lines.length - 1] || "");""",
+     """        if (view.lastSaid === title + body) return;   """ + TAG + """: never the same reply twice
+        view.lastSaid = title + body;
+        var asks = /\\?\\s*$/.test(lines[lines.length - 1] || "");""", 1),
+]
+
+
+def apply_v68(out):
+    for old, new, n in UX16:
+        if out.count(old) != n:
+            print(f"chat-patch: v68-pass anchor not found: {old[:50]!r} - untouched", file=sys.stderr)
+            return None
+        out = out.replace(old, new)
+    return out
+# ==== v68 (end) ====
+
+
+# ==== v69: build 9 (owner 2026-12-06): the model menu ("Opus ⌄") is the kit's pop-up menu ====
+# PkMenuPanel, as PkMenuSelect uses it: raised, G2, rows on the menu's 12 padding, the current model = the
+# thick check + bold (no pill), the hover pill (hoverPill) only under the pointer or the keys, the current
+# row lying on the button, kept inside the island and snapped concentric into its corner when near one;
+# keys: up / down, Enter, Esc, type-ahead. The model's note is the row's faint hint. view.modelMenu stays
+# the menu's state (the button, Esc and goBack keep working).
+V69_START = "    // v49: the model menu, over the toolbar's pill\n    MouseArea {\n"
+V69_END = "    Column {\n        anchors.centerIn: parent\n        width: parent.width - 60\n"
+V69_NEW = """    // v49: the model menu, over the toolbar's pill
+    """ + TAG + """: the kit's pop-up menu (PkMenuPanel, like PkMenuSelect)
+    PkMenuPanel {
+        id: modelMenuBox
+        parent: view.Window.window ? view.Window.window.contentItem : view
+        sys: view.sys; host: modelPill
+        lead: 22; rowH: 30; minWidth: 240
+        readonly property int cur: { var id = view.sys.cfg.aiModel || "opus"; for (var i = 0; i < view.models.length; i++) if (view.models[i].id === id) return i; return 0; }
+        items: view.models.map(m => ({ id: m.id, text: m.name, hint: m.note, checked: m.id === (view.sys.cfg.aiModel || "opus") }))
+        onChosen: (i, id) => { view.sys.cfg.aiModel = id; view.sys.saveCfg(); view.modelMenu = false; input.forceActiveFocus(); }
+        onShownChanged: if (!shown) view.modelMenu = false
+        Component.onDestruction: modelMenuBox.shown = false
+    }
+    Connections {
+        target: view
+        function onModelMenuChanged() {
+            if (view.modelMenu) { if (!modelMenuBox.shown) modelMenuBox.openAt(modelPill, modelRow.x, modelPill.height / 2, modelMenuBox.cur); }
+            else modelMenuBox.dismiss(true);
+        }
+    }
+"""
+
+
+def apply_v69(out):
+    a, b = out.find(V69_START), out.find(V69_END)
+    if out.count(V69_START) != 1 or out.count(V69_END) != 1 or not 0 <= a < b or "id: modelMenuBox" not in out[a:b]:
+        print("chat-patch: v69-pass anchor not found (model menu) - untouched", file=sys.stderr)
+        return None
+    return out[:a] + V69_NEW + out[b:]
+# ==== v69 (end) ====
+
+
+# ==== v70: build 10 (owner 2026-12-07): the thread's scroll fade is the kit's PkScrollFade ====
+# The v51 fades were two gradients painted over the thread in the page's black; now the thread itself
+# fades out (an alpha mask on the ScrollView's Flickable, ui/PkScrollFade.qml), only where there is more
+# to scroll to, and only while it can scroll (the layer is off otherwise). The scroll nub sits outside
+# the Flickable, so it is not masked.
+V70_START = "    // v51: the message list fades out at its edges, only where there is more to scroll to\n    Rectangle {\n"
+V70_END = "    // v49: a picture over the thread only (the box and the shelf stay); × or Esc: back where you were\n"
+V70_NEW = """    // v51: the message list fades out at its edges, only where there is more to scroll to
+    """ + TAG + """: the kit's scroll fade (PkScrollFade) on the thread's own Flickable
+    Binding { target: scroll.contentItem; property: "layer.enabled"; value: view.service === "chat" && scroll.contentHeight > scroll.height + 1 }
+    Binding { target: scroll.contentItem; property: "layer.effect"; value: threadFadeC }
+    Component { id: threadFadeC; PkScrollFade { flick: scroll.contentItem } }
+"""
+
+
+def apply_v70(out):
+    a, b = out.find(V70_START), out.find(V70_END)
+    if out.count(V70_START) != 1 or out.count(V70_END) != 1 or not 0 <= a < b or out[a:b].count("    Rectangle {\n") != 2:
+        print("chat-patch: v70 anchor not found (thread fade) - untouched", file=sys.stderr)
+        return None
+    return out[:a] + V70_NEW + out[b:]
+# ==== v70 (end) ====
 
 
 def read(p):
@@ -1717,7 +2530,2621 @@ UX6 = [
 ]
 
 
+# ==== v49 (begin): generated section ====
+# v49, the redesign picked from the round-1 previews (/tmp/pk/claude-r1): composer-first (no header,
+# the controls in the message box), every tool call folded into one live activity line or Claude's plan
+# (bridge.py streams its TodoWrite todos and tags subagent steps), tools / files / replies in cards,
+# the shimmer on what Claude is doing, the pictures on a shelf with a viewer over the thread, and the
+# / picker rich or simple (Settings > Claude > Chat, ~/.config/panacea-claude/chat-ui.json).
+V49_PanaceaClaudeSteps_js = r'''.pragma library
+// written by chat-patch.py (panacea-claude-bridge)
+// What a run's steps (bridge.py's live.json / a reply's timeline) mean for the chat: each tool
+// call in words (icon, verb, object), subagents grouped with their own steps, Claude's plan
+// (its TodoWrite todos) with the tool calls folded into the phase they belong to, and counts.
+
+var PAST = { Reading: "Read", Running: "Ran", Searching: "Searched", Looking: "Looked", Editing: "Edited",
+             Writing: "Wrote", Opening: "Opened", Clicking: "Clicked", Typing: "Typed", Pressing: "Pressed",
+             Scrolling: "Scrolled", Taking: "Took", Closing: "Closed", Waiting: "Waited", Checking: "Checked",
+             Using: "Used", Fetching: "Fetched", Finding: "Found" };
+
+function home(p) { return String(p).replace(/^\/home\/[^\/]+/, "~"); }
+
+function isAgent(s) {
+    if (!s || s.k !== "tool") return false;
+    if (s.agent === true) return true;
+    var n = String(s.n || "");
+    return n === "Agent" || n === "Task" || /^Using (Agent|Task)$/.test(String(s.t || ""));
+}
+
+function agentName(s) {
+    if (s.agent === true || s.n === "Agent" || s.n === "Task") return String(s.t || "Subagent");
+    try { var o = JSON.parse(String(s.d || "{}")); return String(o.description || o.subagent_type || "Subagent"); } catch (e) {}
+    return "Subagent";
+}
+
+function failed(s) {
+    if (!s) return false;
+    if (s.k === "tool") return !!s.err;
+    if (s.k === "card") return s.decision === "allow" && !s.ok;
+    return false;
+}
+
+var NOT_BASH = /^(Reading|Searching|Looking|Editing|Writing|Opening|Using|Clicking|Typing|Pressing|Scrolling|Taking|Closing|Waiting|Checking) /;
+
+// -> { icon, verb, obj, red }: red = the object is a command (shown in the red of code)
+function describe(s) {
+    s = s || {};
+    var t = String(s.t || ""), d = String(s.d || ""), n = String(s.n || ""), run = s.k === "tool" && s.done === false, m;
+    function v(pres, past) { return run ? pres : past; }
+    function words(icon) {
+        var w = t.split(" ");
+        return { icon: icon, verb: run ? w[0] : (PAST[w[0]] || w[0]), obj: w.slice(1).join(" ").replace(/ in Claude's Zen$/, ""), red: false };
+    }
+    if (s.k === "card") return { icon: "shield-check", verb: String(s.title || "Approved action"), obj: String(s.body || "").split("\n")[0], red: true };
+    if (isAgent(s)) return { icon: "robot", verb: "Agent", obj: agentName(s), red: false };
+    if (n === "Bash" || (!n && /^Running /.test(t)) || (!n && d && !NOT_BASH.test(t))) {
+        // the command itself when it is short; a long or multi-line one by its description
+        // (opening the card shows the whole command)
+        var cmd = d || t.replace(/^Running /, ""), desc = /^Running /.test(t) ? "" : t;
+        if (desc && (cmd.indexOf("\n") >= 0 || cmd.length > 60)) return { icon: "terminal-window", verb: v("Running", "Ran"), obj: desc, red: false };
+        return { icon: "terminal-window", verb: v("Running", "Ran"), obj: cmd.split("\n")[0], red: true };
+    }
+    if ((m = /^Searching the web: (.*)$/.exec(t))) return { icon: "globe", verb: v("Searching", "Searched"), obj: m[1], red: false };
+    if ((m = /^Reading (https?:\/\/\S+)/.exec(t))) return { icon: "globe", verb: v("Reading", "Read"), obj: m[1], red: false };
+    if (/^mcp__claudezilla/.test(n) || / in Claude's Zen$| the page|tabs?$|a tab$|a key$|^Pressing /.test(t)) return words("browser");
+    if ((m = /^Reading (.*)$/.exec(t))) return { icon: "file-text", verb: v("Reading", "Read"), obj: home(m[1]), red: false };
+    if ((m = /^Searching files for (.*)$/.exec(t))) {
+        var inp = / in (.*)$/.exec(d);
+        return { icon: "magnifying-glass", verb: v("Searching", "Searched"), obj: '"' + m[1] + '"' + (inp ? " in " + home(inp[1]) : ""), red: false };
+    }
+    if ((m = /^Looking for (.*)$/.exec(t))) return { icon: "magnifying-glass", verb: v("Looking for", "Looked for"), obj: m[1], red: false };
+    if ((m = /^Editing (.*)$/.exec(t))) return { icon: "pencil-simple", verb: v("Editing", "Edited"), obj: home(m[1]), red: false };
+    if ((m = /^Writing (.*)$/.exec(t))) return { icon: "pencil-simple", verb: v("Writing", "Wrote"), obj: home(m[1]), red: false };
+    if ((m = /^Using (.*)$/.exec(t))) return { icon: "lightning", verb: v("Using", "Used"), obj: m[1].replace(/^mcp__/, "").replace(/__/g, " · "), red: false };
+    return words("lightning");
+}
+
+function base(p) { p = String(p).replace(/\/+$/, ""); return p.slice(p.lastIndexOf("/") + 1) || p; }
+function clip(x, n) { x = String(x).replace(/\s+/g, " ").trim(); return x.length > n ? x.slice(0, n - 1) + "…" : x; }
+// what the live line says: one short, human phrase - never a raw command
+function phrase(s) {
+    s = s || {};
+    var t = String(s.t || ""), n = String(s.n || ""), d = String(s.d || ""), m;
+    if (isAgent(s)) return "Waiting on the agent: " + clip(agentName(s), 40);
+    if (n === "Bash" || (!n && /^Running /.test(t)) || (!n && d && !NOT_BASH.test(t))) {
+        var desc = /^Running /.test(t) ? "" : t;
+        return desc && desc.length <= 48 && desc.indexOf("\n") < 0 ? desc : "Running a shell command";
+    }
+    if (/^Searching the web: /.test(t)) return "Searching the web";
+    if ((m = /^Reading (https?:\/\/[^\/\s]+)/.exec(t))) return "Reading " + m[1].replace(/^https?:\/\/(www\.)?/, "");
+    if (/^mcp__claudezilla/.test(n) || / in Claude's Zen$| the page|tabs?$|a tab$|a key$|^Pressing /.test(t)) return clip(t.replace(/ in Claude's Zen$/, "").replace(/^Opening https?:\/\/(www\.)?([^\/\s]+).*/, "Opening $2"), 44);
+    if ((m = /^Reading (.*)$/.exec(t))) return "Reading " + clip(base(m[1]), 36);
+    if (/^Searching files for /.test(t)) return "Searching files";
+    if (/^Looking for /.test(t)) return "Looking for files";
+    if ((m = /^Editing (.*)$/.exec(t))) return "Editing " + clip(base(m[1]), 36);
+    if ((m = /^Writing (.*)$/.exec(t))) return "Writing " + clip(base(m[1]), 36);
+    if ((m = /^Using (.*)$/.exec(t))) return "Using " + clip(m[1].replace(/^mcp__/, "").replace(/__/g, " "), 36);
+    return clip(t, 44) || "Working";
+}
+
+function action(s) {
+    var x = describe(s);
+    return (x.verb + " " + x.obj).trim();
+}
+
+// the run, organised: main rows (tools, approved actions, subagents as one row each, and Claude's
+// interim remarks as dim notes), the plan's phases (2+ todos) with their rows, counts, what is
+// happening right now and the latest remark (the live line's caption). A subagent's own steps and
+// remarks (bridge "p") go under its row. The old bridge didn't tag them: whatever comes after a
+// subagent that is still running is taken as its own.
+// v53: the live line's caption - the main agent's latest remark, only while a tool it started
+// after that remark is running; one line. A remark with nothing after it is the reply (shown as the reply, not here);
+// one followed by finished tools is history.
+function caption(steps) {
+    steps = steps || [];
+    var L = steps.length - 1;
+    while (L >= 0 && (!steps[L] || steps[L].p || steps[L].k === "think")) L--;
+    if (L >= 0 && steps[L].k === "text") return String(steps[L].t || "");   // v54: just said, not settled yet
+    if (L < 0 || steps[L].k !== "tool" || steps[L].done !== false || isAgent(steps[L])) return "";
+    for (var q = L - 1; q >= 0; q--) {
+        var x = steps[q] || {};
+        if (x.p || x.k === "think") continue;
+        if (x.k === "text") return String(x.t || "");
+        if (x.k !== "tool") return "";
+    }
+    return "";
+}
+
+function build(steps, todos) {
+    steps = steps || []; todos = todos || [];
+    var agents = {}, main = [], n = 0, err = 0, nAgents = 0, i, s, note = "";
+    for (i = 0; i < steps.length; i++) {
+        s = steps[i];
+        if (isAgent(s) && s.id && !agents[s.id]) agents[s.id] = { step: s, kids: [], name: agentName(s), err: 0, running: s.done === false, note: "" };
+    }
+    var tagged = false;
+    for (i = 0; i < steps.length; i++) if (steps[i] && steps[i].p) { tagged = true; break; }
+    var seen = {}, open = null, lastPh;
+    for (i = 0; i < steps.length; i++) {
+        s = steps[i];
+        if (!s || (s.k !== "tool" && s.k !== "card" && s.k !== "text")) continue;
+        if (isAgent(s)) {
+            if (!s.id || seen[s.id]) continue;
+            seen[s.id] = true; nAgents++;
+            if (s.ph !== undefined && s.ph !== null) lastPh = s.ph;
+            main.push({ agent: agents[s.id], ph: lastPh });
+            if (!tagged && s.done === false) open = agents[s.id];
+            continue;
+        }
+        var owner = s.p && agents[s.p] ? agents[s.p] : (!tagged && open && !s.p ? open : null);
+        if (owner) {
+            owner.kids.push(s);
+            if (s.k === "text") owner.note = String(s.t || "");
+            else { n++; if (failed(s)) { err++; owner.err++; } }
+            continue;
+        }
+        if (s.p) continue;                         // a subagent's remark whose row fell off: never the main thread
+        if (s.ph !== undefined && s.ph !== null) lastPh = s.ph;
+        if (s.k === "text") { note = String(s.t || ""); main.push({ note: s, ph: lastPh }); continue; }
+        n++;
+        if (failed(s)) err++;
+        main.push({ step: s, ph: lastPh });
+    }
+    // right now: the main thread's running tool; else a running subagent's ("name · action")
+    var act = "", agentAct = "";
+    for (i = steps.length - 1; i >= 0; i--) {
+        s = steps[i];
+        if (!s || s.k !== "tool" || s.done !== false || isAgent(s)) continue;
+        var ow = null;
+        for (var id0 in agents) if (agents[id0].kids.indexOf(s) >= 0) { ow = agents[id0]; break; }
+        if (ow) { if (!agentAct) agentAct = "Agent · " + phrase(s); continue; }
+        act = phrase(s); break;
+    }
+    if (!act && !agentAct) {
+        for (var id in agents) if (agents[id].running) { agentAct = phrase(agents[id].step); break; }
+    }
+    var running = [];
+    for (var a in agents) if (agents[a].running) running.push(agents[a]);
+    for (var r = 0; r < running.length; r++) {
+        var cur = "";
+        for (var k = running[r].kids.length - 1; k >= 0; k--) if (running[r].kids[k].k === "tool" && running[r].kids[k].done === false) { cur = phrase(running[r].kids[k]); break; }
+        running[r].action = cur || "Thinking";
+    }
+    var phases = [];
+    if (todos.length >= 2) {
+        for (var j = 0; j < todos.length; j++)
+            phases.push({ title: String(todos[j].t || ""), active: String(todos[j].a || ""), status: String(todos[j].s || ""), items: [], n: 0, agents: 0, err: 0 });
+        for (var q = 0; q < main.length; q++) {
+            var ph = main[q].ph;
+            ph = (ph === undefined || ph === null) ? 0 : Math.max(0, Math.min(phases.length - 1, ph));
+            var P = phases[ph];
+            P.items.push(main[q]);
+            if (main[q].agent) { P.agents++; P.err += main[q].agent.err; for (var z = 0; z < main[q].agent.kids.length; z++) if (main[q].agent.kids[z].k !== "text") P.n++; }
+            else if (main[q].step) { P.n++; if (failed(main[q].step)) P.err++; }
+        }
+    }
+    var tools = 0;
+    for (var w = 0; w < main.length; w++) if (!main[w].note) tools++;
+    return { main: main, phases: phases, n: n, err: err, agents: nAgents, action: act || agentAct, running: running,
+             note: caption(steps), tools: tools };
+}
+
+function fmt(secs) {
+    secs = Math.max(0, Math.floor(secs));
+    var m = Math.floor(secs / 60), s = secs % 60;
+    return m ? m + "m " + (s < 10 ? "0" : "") + s + "s" : s + "s";
+}
+
+// ---- v52: a turn you wrote into while it ran is several exchanges, not one run.
+// Each message of yours ("you" step) closes the work before it: that work folds to its own
+// summary, the remark Claude made right before your message (after its last tool) is its
+// reply, your message a bubble, and a new run starts after it. Only remarks followed by more
+// tools in the same stretch are interim.
+function youKey(s) { return String((s && s.t) || "").replace(/\s+/g, " ").trim().slice(0, 200); }
+function trailingReply(acc) {
+    // the main agent's remarks after its last tool (subagent remarks, thinking skipped)
+    var i = acc.length, txt = [];
+    while (i > 0) {
+        var s = acc[i - 1] || {};
+        if (s.k === "think" || s.p) { i--; continue; }
+        if (s.k !== "text") break;
+        txt.unshift(String(s.t || "")); i--;
+    }
+    var rest = [];
+    for (var j = 0; j < acc.length; j++) if (j < i || acc[j].k === "think" || acc[j].p) rest.push(acc[j]);
+    return { steps: rest, reply: txt.join("\n\n").trim() };
+}
+// marks: remarks already shown as a reply (by key). v54: once a reply, always a reply - even when
+// more work follows it in the same turn (a hand-back, a task notice, more tools), it closes its
+// stretch like a message of yours would, so nothing that was shown as a reply disappears again.
+function segments(steps, marks) {
+    steps = steps || []; marks = marks || {};
+    var closed = [], acc = [];
+    for (var i = 0; i < steps.length; i++) {
+        var s = steps[i] || {};
+        if (s.k === "text" && !s.p && marks[youKey(s)]) {
+            acc.push(s);
+            var tm = trailingReply(acc);
+            closed.push({ steps: tm.steps, reply: tm.reply, you: null });
+            acc = [];
+        } else if (s.k === "you") {
+            var tr = trailingReply(acc);
+            closed.push({ steps: tr.steps, reply: tr.reply, you: { t: String(s.t || ""), f: String(s.f || "") } });
+            acc = [];
+        } else acc.push(s);
+    }
+    return { closed: closed, cur: acc };
+}
+// stored stretches + ones seen now: the same message of yours is the same stretch (the live
+// window may have lost the start of one: the longer copy wins); new ones are added in order
+function segKey(g) { return g.you && g.you.t ? "y:" + youKey(g.you) : "r:" + youKey({ t: g.reply }); }
+function mergeSegs(a, b) {
+    var out = (a || []).slice(), from = 0;
+    for (var i = 0; i < (b || []).length; i++) {
+        var k = segKey(b[i]), hit = -1;
+        for (var j = from; j < out.length; j++) if (segKey(out[j]) === k) { hit = j; break; }
+        if (hit < 0) { out.push(b[i]); from = out.length; continue; }
+        var o = out[hit], n = b[i];
+        if ((n.steps || []).length > (o.steps || []).length || (!o.reply && n.reply))
+            out[hit] = { steps: (n.steps || []).length >= (o.steps || []).length ? n.steps : o.steps, reply: n.reply || o.reply, you: n.you };
+        from = hit + 1;
+    }
+    return out;
+}
+function spanSecs(steps) {
+    var a = -1, b = -1;
+    for (var i = 0; i < (steps || []).length; i++) if (steps[i].ts !== undefined) { if (a < 0) a = steps[i].ts; b = steps[i].ts; }
+    return a >= 0 && b > a ? b - a : -1;
+}
+
+// ---- v54: the thread, like Claude Code's own: every remark of the main agent is a message, in
+// order, never folded or reclassified; the tool steps between two of them fold into one work
+// block right where they happened; your messages are bubbles. A subagent's steps and remarks
+// go into the block that holds its Agent row.
+function stepKey(s) {
+    if (!s) return "";
+    if (s.k === "tool" || s.k === "card") return s.k + ":" + (s.id || youKey(s));
+    return s.k + ":" + (s.p || "") + ":" + youKey(s);
+}
+// everything seen so far + the bridge's current window (which may have dropped older steps):
+// steps already known are updated in place, new ones go where the window has them
+function mergeSteps(S, W) {
+    function keep(x) { return x && x.k !== "think"; }
+    var out = (S || []).filter(keep); W = (W || []).filter(keep);
+    if (!W.length) return out;
+    if (!out.length) return W;
+    var where = {};
+    for (var i = 0; i < out.length; i++) { var k = stepKey(out[i]); (where[k] = where[k] || []).push(i); }
+    function find(k, after) { var a = where[k]; if (!a) return -1; for (var q = 0; q < a.length; q++) if (a[q] > after) return a[q]; return -1; }
+    var pos = out.length - 1;
+    for (var j = 0; j < W.length; j++) { var f = find(stepKey(W[j]), -1); if (f >= 0) { pos = f - 1; break; } }
+    var res = out.slice(0, pos + 1), rest = out.slice(pos + 1), ri = 0;
+    for (var w = 0; w < W.length; w++) {
+        var kw = stepKey(W[w]), hit = -1;
+        for (var r = ri; r < rest.length; r++) if (stepKey(rest[r]) === kw) { hit = r; break; }
+        if (hit >= 0) { for (var c = ri; c < hit; c++) res.push(rest[c]); ri = hit + 1; }
+        res.push(W[w]);
+    }
+    for (; ri < rest.length; ri++) res.push(rest[ri]);
+    return res;
+}
+function blocks(steps, answer) {
+    var out = [], work = null, byAgent = {};
+    steps = steps || [];
+    for (var i = 0; i < steps.length; i++) {
+        var s = steps[i];
+        if (!s || s.k === "think") continue;
+        if (s.k === "text" && !s.p) { work = null; out.push({ k: "text", t: String(s.t || ""), key: stepKey(s) }); continue; }
+        if (s.k === "you") { work = null; out.push({ k: "you", t: String(s.t || ""), f: String(s.f || ""), key: stepKey(s) }); continue; }
+        var into = s.p && byAgent[s.p] ? byAgent[s.p] : null;
+        if (!into) { if (!work) { work = { k: "work", steps: [], key: "w:" + stepKey(s) }; out.push(work); } into = work; }
+        into.steps.push(s);
+        if (isAgent(s) && s.id) byAgent[s.id] = into;
+    }
+    var a = String(answer || "").trim();      // the final reply is the message itself: not twice
+    if (a && out.length && out[out.length - 1].k === "text" && out[out.length - 1].t.trim() === a) out.pop();
+    return out;
+}
+'''
+
+V49_PanaceaClaudeShimmer_qml = r'''import QtQuick
+
+// written by chat-patch.py (panacea-claude-bridge)
+// One line of text with a light band sweeping through it, like current AI apps show "Thinking":
+// grey letters, a soft white highlight passing left to right (1.5 s sweep, 0.7 s rest). A new
+// text cross-fades in. Reduce motion (Settings > Motion): plain text, nothing moves.
+// The band is the same text in white, seen through a row of thin clipped slices whose opacity
+// rises and falls (a soft edge without shaders or masks, so it shows the same everywhere).
+Item {
+    id: sh
+    property var sys
+    property string text: ""
+    property int size: 12
+    property bool bold: false
+    property bool running: true
+    property color base: Qt.rgba(1, 1, 1, 0.42)
+    property color glow: "#ffffff"
+    property color rest: Qt.rgba(1, 1, 1, 0.75)      // v57: the text when nothing moves
+    Behavior on base { ColorAnimation { duration: 160 } }
+    Behavior on glow { ColorAnimation { duration: 160 } }
+    Behavior on rest { ColorAnimation { duration: 160 } }
+    property string family: sys ? sys.fontFam : "monospace"
+    readonly property bool still: !sys || !!sys.noMotion
+    readonly property bool moving: running && !still && visible && text.length > 0
+    implicitWidth: baseText.implicitWidth
+    implicitHeight: baseText.implicitHeight
+    property real prog: 0            // 0: the band wholly before the text, 1: wholly past its end
+    // v54: in pixels, from the text's real width - the band always leaves it fully (a short word
+    // like "Thinking" kept a sliver of glow on its last letter while resting)
+    readonly property real textW: Math.min(sh.width, baseText.implicitWidth)
+    readonly property real cx: -sh.bandW / 2 - 2 + sh.prog * (sh.textW + sh.bandW + 4)
+    readonly property int slices: 11
+    readonly property real bandW: Math.max(40, Math.min(140, sh.textW * 0.6))
+
+    Item {
+        id: content
+        width: sh.width; height: sh.height
+        Text {
+            id: baseText
+            width: parent.width; height: parent.height
+            verticalAlignment: Text.AlignVCenter
+            text: sh.text; textFormat: Text.PlainText; elide: Text.ElideRight; maximumLineCount: 1
+            color: sh.moving ? sh.base : sh.rest
+            font { family: sh.family; pixelSize: sh.size; weight: sh.bold ? Font.DemiBold : Font.Normal }
+        }
+        Repeater {
+            model: sh.moving ? sh.slices : 0
+            delegate: Item {
+                required property int index
+                readonly property real sw: sh.bandW / sh.slices
+                readonly property real d: (index + 0.5) / sh.slices * 2 - 1          // -1 .. 1 across the band
+                x: sh.cx - sh.bandW / 2 + index * sw
+                width: Math.ceil(sw) + 0.5; height: parent.height
+                clip: true
+                opacity: Math.pow(Math.cos(d * Math.PI / 2), 2)                      // soft rise and fall
+                Text {
+                    x: -parent.x; width: content.width; height: content.height
+                    verticalAlignment: Text.AlignVCenter
+                    text: sh.text; textFormat: Text.PlainText; elide: Text.ElideRight; maximumLineCount: 1
+                    color: sh.glow
+                    font: baseText.font
+                }
+            }
+        }
+    }
+    SequentialAnimation on prog {
+        running: sh.moving
+        loops: Animation.Infinite
+        NumberAnimation { from: 0; to: 1; duration: 1500; easing.type: Easing.InOutSine }
+        PauseAnimation { duration: 700 }
+    }
+    // a new phrase cross-fades in, rising a little
+    onTextChanged: if (!still) swap.restart()
+    ParallelAnimation {
+        id: swap
+        NumberAnimation { target: content; property: "opacity"; from: 0.55; to: 1; duration: 220; easing.type: Easing.OutCubic }
+        NumberAnimation { target: content; property: "y"; from: 3; to: 0; duration: 220; easing.type: Easing.OutCubic }
+    }
+}
+'''
+
+V49_PanaceaClaudeTool_qml = r'''import QtQuick
+import "PanaceaClaudeSteps.js" as Steps
+
+// written by chat-patch.py (panacea-claude-bridge)
+// One step of the work. A tool call is a quiet line - icon, what it did ("Ran", "Read",
+// "Edited"...) and on what (a command in a soft code red, a path or query in grey), a faint check
+// when done, or a red dot and the error's first line in muted red. No surface of its own.
+// Only an approved action (k "card": "allowed · done") keeps the card. A click opens what it ran
+// and what came back.
+Item {
+    id: tc
+    property var sys
+    readonly property var t: sys.pk
+    property var step: ({})
+    property real r: 14
+    property bool open: false
+    readonly property string k: String(step.k || "")
+    readonly property bool running: k === "tool" && step.done === false
+    readonly property bool failed: Steps.failed(step)
+    readonly property var info: Steps.describe(step)
+    readonly property string detail: k === "card" ? String(step.body || "") : String(step.d || "")
+    readonly property string output: String(step.out || "")
+    readonly property bool card: k === "card"
+    readonly property bool canOpen: detail.length > 0 || output.length > 0
+    readonly property string rightText: k === "card"
+        ? (step.decision === "allow" ? (step.ok ? "allowed · done" : "allowed · failed") : step.decision === "deny" ? "denied" : "no answer")
+        : (failed ? output.split("\n").filter(function (x) { return x.trim().length > 0; })[0] || "error" : "")
+    implicitHeight: box.height
+    height: implicitHeight
+
+    Rectangle {
+        id: box
+        width: parent.width
+        height: row.height + (tc.open ? body.height + 6 : 0)
+        radius: tc.card ? tc.r : 6
+        color: tc.card ? tc.t.surface : "transparent"   // no hover wash
+        clip: true
+        Behavior on color { ColorAnimation { duration: tc.t.dFast } }
+        Behavior on height { NumberAnimation { duration: tc.t.dBase; easing.type: Easing.OutCubic } }
+
+        Item {
+            id: row
+            width: parent.width; height: tc.card ? 32 : 24
+            PkIcon {
+                id: ic
+                x: tc.card ? 11 : 4; anchors.verticalCenter: parent.verticalCenter
+                visible: !tc.failed
+                sys: tc.sys; name: tc.info.icon; size: tc.card ? tc.t.iXs : tc.t.iXs - 2
+                color: tc.card ? tc.t.soft : tc.t.faint
+            }
+            Rectangle {      // failed: a red dot in the icon's place
+                visible: tc.failed
+                x: tc.card ? 15 : 7; anchors.verticalCenter: parent.verticalCenter
+                width: 6; height: 6; radius: 3; color: tc.t.accent
+            }
+            Text {
+                id: verb
+                x: tc.card ? 33 : 24; anchors.verticalCenter: parent.verticalCenter
+                width: Math.min(implicitWidth, parent.width * 0.45)
+                elide: Text.ElideRight; textFormat: Text.PlainText
+                text: tc.info.verb
+                color: tc.card ? tc.t.fg : tc.t.soft
+                font { family: tc.t.font; pixelSize: tc.card ? tc.t.tLabel : tc.t.tCaption + 1; weight: tc.card ? Font.DemiBold : Font.Normal }
+            }
+            Text {
+                id: obj
+                anchors.left: verb.right; anchors.leftMargin: 8
+                anchors.right: right.left; anchors.rightMargin: 10
+                anchors.verticalCenter: parent.verticalCenter
+                elide: Text.ElideMiddle; maximumLineCount: 1; textFormat: Text.PlainText
+                text: tc.info.obj
+                color: tc.card ? (tc.info.red || tc.failed ? tc.t.accentText : tc.t.muted)
+                               : tc.info.red ? Qt.rgba(1, 0.48, 0.5, 0.62) : tc.t.faint
+                font { family: tc.t.font; pixelSize: tc.card ? tc.t.tLabel : tc.t.tCaption + 1 }
+            }
+            Item {
+                id: right
+                anchors.right: parent.right; anchors.rightMargin: tc.card ? 11 : 6
+                anchors.verticalCenter: parent.verticalCenter
+                height: 16
+                // v52: the text's natural width from TextMetrics (an elided Text's implicitWidth follows its width: a loop)
+                width: tc.running ? 8 : rt.visible ? Math.min(Math.ceil(rtm.advanceWidth) + 1, row.width * 0.38) : 14
+                TextMetrics { id: rtm; text: tc.rightText; font: rt.font }
+                Rectangle {          // running: a soft pulse
+                    anchors.centerIn: parent; width: 6; height: 6; radius: 3
+                    visible: tc.running; color: tc.t.fg
+                    SequentialAnimation on opacity {
+                        running: tc.running && !tc.t.still; loops: Animation.Infinite
+                        NumberAnimation { to: 0.2; duration: 650; easing.type: Easing.InOutSine }
+                        NumberAnimation { to: 1; duration: 650; easing.type: Easing.InOutSine }
+                    }
+                }
+                Text {
+                    id: rt
+                    anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                    width: parent.width
+                    visible: !tc.running && tc.rightText.length > 0
+                    horizontalAlignment: Text.AlignRight
+                    elide: Text.ElideRight; maximumLineCount: 1; textFormat: Text.PlainText
+                    text: tc.rightText
+                    color: tc.failed ? (tc.card ? tc.t.accentText : Qt.rgba(1, 0.48, 0.5, 0.7)) : tc.t.muted
+                    font { family: tc.t.font; pixelSize: tc.t.tCaption }
+                }
+                PkIcon {
+                    anchors.centerIn: parent
+                    visible: !tc.running && !rt.visible
+                    sys: tc.sys; name: "check"; size: tc.t.iXs - (tc.card ? 1 : 3)
+                    color: tc.card ? tc.t.muted : tc.t.faint; opacity: tc.card ? 1 : 0.7
+                }
+            }
+            MouseArea {
+                id: ma
+                anchors.fill: parent; hoverEnabled: true
+                enabled: tc.canOpen
+                cursorShape: tc.canOpen ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: tc.open = !tc.open
+            }
+        }
+        Rectangle {
+            id: body
+            x: tc.card ? 6 : 24; y: row.height
+            width: parent.width - x - 6; height: bodyCol.implicitHeight + 16
+            visible: tc.open
+            radius: Math.max(6, tc.r - 6)
+            color: tc.t.scrim
+            Column {
+                id: bodyCol
+                x: 10; y: 8; width: parent.width - 20; spacing: tc.t.s2
+                TextEdit {
+                    visible: tc.detail.length > 0
+                    width: parent.width; readOnly: true; selectByMouse: true
+                    wrapMode: TextEdit.WrapAnywhere; textFormat: TextEdit.PlainText
+                    text: tc.detail; color: tc.info.red ? tc.t.accentText : tc.t.fg
+                    selectionColor: tc.t.on; selectedTextColor: tc.t.onInk
+                    font { family: tc.t.font; pixelSize: tc.t.tCaption }
+                }
+                TextEdit {
+                    visible: tc.output.length > 0
+                    width: parent.width; readOnly: true; selectByMouse: true
+                    wrapMode: TextEdit.WrapAnywhere; textFormat: TextEdit.PlainText
+                    text: tc.output; color: tc.failed ? tc.t.accentText : tc.t.soft
+                    selectionColor: tc.t.on; selectedTextColor: tc.t.onInk
+                    font { family: tc.t.font; pixelSize: tc.t.tCaption }
+                }
+            }
+        }
+    }
+}
+'''
+
+V49_PanaceaClaudeAgent_qml = r'''import QtQuick
+import "PanaceaClaudeSteps.js" as Steps
+
+// written by chat-patch.py (panacea-claude-bridge)
+// A subagent: one grouped line, never mixed into the main list. "Agent  what it does   3 steps ›";
+// while it works, its own live line under it (its current action, shimmering). Opened, its own
+// steps and remarks, quiet lines indented under it.
+Item {
+    id: ag
+    property var sys
+    readonly property var t: sys.pk
+    property var a: ({ step: {}, kids: [], name: "" })
+    property real r: 14
+    property real started: 0        // the run's start (epoch s), for this agent's time
+    property real now: 0
+    property bool open: false
+    readonly property bool running: !!(a.step && a.step.done === false)
+    readonly property var kids: a.kids || []
+    readonly property int nTools: kids.filter(function (k) { return k.k !== "text"; }).length
+    // its live line: the tool it runs, else its latest sentence
+    readonly property string current: {
+        for (var i = kids.length - 1; i >= 0; i--) if (kids[i].k === "tool" && kids[i].done === false) return Steps.phrase(kids[i]);
+        if (a.note) return String(a.note).replace(/\s+/g, " ").trim();
+        return "Thinking";
+    }
+    readonly property real since: a.step && a.step.ts !== undefined && started > 0 ? Math.max(0, now - started - a.step.ts) : -1
+    implicitHeight: box.height
+    height: implicitHeight
+
+    Rectangle {
+        id: box
+        width: parent.width
+        height: head.height + (ag.running ? liveRow.height : 0) + (ag.open && ag.kids.length ? kidCol.height + 4 : 0)
+        radius: 6
+        color: "transparent"   // no hover wash
+        clip: true
+        Behavior on color { ColorAnimation { duration: ag.t.dFast } }
+        Behavior on height { NumberAnimation { duration: ag.t.dBase; easing.type: Easing.OutCubic } }
+        Item {
+            id: head
+            width: parent.width; height: 26
+            PkIcon { x: 4; anchors.verticalCenter: parent.verticalCenter; sys: ag.sys; name: "robot"; size: ag.t.iXs - 2; color: ag.t.muted }
+            Text {
+                id: lbl
+                x: 24; anchors.verticalCenter: parent.verticalCenter
+                text: "Agent"; color: ag.t.soft
+                font { family: ag.t.font; pixelSize: ag.t.tCaption + 1; weight: Font.DemiBold }
+            }
+            Text {
+                anchors.left: lbl.right; anchors.leftMargin: 8
+                anchors.right: meta.left; anchors.rightMargin: 10
+                anchors.verticalCenter: parent.verticalCenter
+                elide: Text.ElideRight; textFormat: Text.PlainText
+                text: ag.a.name || "Subagent"; color: ag.t.muted
+                font { family: ag.t.font; pixelSize: ag.t.tCaption + 1 }
+            }
+            Row {
+                id: meta
+                anchors.right: parent.right; anchors.rightMargin: 6
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 6
+                Rectangle { visible: (ag.a.err || 0) > 0; width: 6; height: 6; radius: 3; color: ag.t.accent; anchors.verticalCenter: parent.verticalCenter }
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: ag.nTools + (ag.nTools === 1 ? " step" : " steps")
+                    color: ag.t.faint; font { family: ag.t.font; pixelSize: ag.t.tCaption }
+                }
+                PkIcon {
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: ag.kids.length > 0
+                    sys: ag.sys; name: "caret-right"; size: ag.t.iXs - 3; color: ag.t.muted
+                    rotation: ag.open ? 90 : 0
+                    Behavior on rotation { NumberAnimation { duration: ag.t.dBase; easing.type: Easing.OutCubic } }
+                }
+            }
+            MouseArea {
+                id: ma
+                anchors.fill: parent; hoverEnabled: true
+                enabled: ag.kids.length > 0
+                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: ag.open = !ag.open
+            }
+        }
+        Component { id: kidTool
+            PanaceaClaudeTool { width: parent ? parent.width : 0; sys: ag.sys; step: parent ? parent.kid : ({}); r: Math.max(8, ag.r - 4) } }
+        Component { id: kidNote      // its remarks, dim, in order
+            Text { width: parent ? parent.width : 0; leftPadding: 24; rightPadding: 6; topPadding: 3; bottomPadding: 3
+                   text: parent ? String(parent.kid.t || "") : ""; textFormat: Text.PlainText; wrapMode: Text.Wrap
+                   maximumLineCount: 6; elide: Text.ElideRight
+                   color: ag.t.muted; font { family: ag.t.font; pixelSize: ag.t.tCaption } } }
+        Item {      // its own live line
+            id: liveRow
+            y: head.height - 4
+            visible: ag.running
+            width: parent.width; height: 22
+            PanaceaClaudeShimmer {
+                x: 24; width: parent.width - x - liveMeta.width - 22; height: 18
+                anchors.verticalCenter: parent.verticalCenter
+                sys: ag.sys; text: ag.current; size: ag.t.tCaption + 1
+            }
+            Text {
+                id: liveMeta
+                anchors.right: parent.right; anchors.rightMargin: 6; anchors.verticalCenter: parent.verticalCenter
+                visible: ag.since >= 0
+                text: ag.since >= 0 ? Steps.fmt(ag.since) : ""
+                color: ag.t.faint; font { family: ag.t.font; pixelSize: ag.t.tCaption }
+            }
+        }
+        Column {
+            id: kidCol
+            x: 20; y: head.height + (ag.running ? liveRow.height : 0)
+            width: parent.width - 20; spacing: 0
+            visible: ag.open
+            Repeater {
+                model: ag.open ? ag.kids : []
+                delegate: Loader {
+                    required property var modelData
+                    width: kidCol.width
+                    property var kid: modelData
+                    sourceComponent: modelData.k === "text" ? kidNote : kidTool
+                }
+            }
+        }
+    }
+}
+'''
+
+V49_PanaceaClaudeActivity_qml = r'''import QtQuick
+import "PanaceaClaudeSteps.js" as Steps
+
+// written by chat-patch.py (panacea-claude-bridge)
+// How Claude's work shows in the chat - never a row per tool call.
+//  working: ONE live line: the pixel Claude, the current action with a light sweeping through it,
+//           the step count (a red dot + "1 warning" if something failed) and the time at the
+//           right; › opens the history inline. With a plan (Claude's TodoWrite todos, 2+), its
+//           phases sit under the line, the live one marked, and the tool calls fold into the
+//           phase they belong to. A subagent is one grouped card with its own live line.
+//  done:    folds to one summary row: "Worked 1m 20s · 10 steps · 1 agent · ● 1 warning ›",
+//           which opens to the same history.
+Item {
+    id: ac
+    property var sys
+    readonly property var t: sys.pk
+    property var steps: []
+    property var todos: []
+    property bool live: false
+    property real started: 0          // epoch seconds (bridge), while working
+    property real secs: -1            // how long it took, once done (-1: not known)
+    property int nOverride: -1
+    property int errOverride: -1
+    property int agentsOverride: -1
+    property string mood: "thinking"  // thinking | working | waiting (a card needs you)
+    property bool open: false
+    property var imageOpener: null    // v51: pictures in its remarks open in the chat's viewer
+    property real r: 20
+    property real now: Date.now() / 1000
+    Timer { interval: 1000; repeat: true; running: ac.live && ac.visible; triggeredOnStart: true; onTriggered: ac.now = Date.now() / 1000 }
+
+    readonly property var m: Steps.build(steps, todos)
+    readonly property bool plan: m.phases.length >= 2
+    readonly property int nSteps: Math.max(nOverride, m.n)
+    readonly property int nErr: Math.max(errOverride, m.err)
+    readonly property int nAgents: Math.max(agentsOverride, m.agents)
+    readonly property real elapsed: live ? (started > 0 ? Math.max(0, now - started) : -1) : secs
+    readonly property bool hasHistory: m.main.length > 0
+    readonly property bool empty: !live && !hasHistory
+    readonly property string actionText: mood === "waiting" ? "Waiting for you" : (m.action || "Thinking")
+    readonly property bool boxed: open || (live && plan) || (live && m.running.length > 1)
+    readonly property string metaText: {
+        var p = [];
+        if (nSteps > 0) p.push(nSteps + (nSteps === 1 ? " step" : " steps"));
+        if (!live && nAgents > 0) p.push(nAgents + (nAgents === 1 ? " agent" : " agents"));
+        return p.join(" · ");
+    }
+    implicitHeight: col.implicitHeight + (boxed ? 6 : 0)
+    height: implicitHeight
+    Behavior on implicitHeight { enabled: !ac.t.still; NumberAnimation { duration: ac.t.dBase; easing.type: Easing.OutCubic } }
+
+    // the surface: the whole block when open / planned, else (done) a pill around the summary
+    Rectangle {
+        width: ac.boxed ? ac.width : head.contentW + 22
+        height: head.height
+        radius: ac.boxed ? 8 : height / 2
+        // v51: no filled surfaces - typography and space carry it; a faint wash only on hover
+        color: "transparent"   // v57: no hover wash - the text turns white instead
+    }
+
+    Column {
+        id: col
+        width: parent.width
+        spacing: 0
+        // ---- the line: live action, or the summary
+        Item {
+            id: head
+            width: parent.width; height: 30
+            readonly property real lx: ac.live ? 1 : 8
+            readonly property real contentW: (ac.live ? critter.width + 10 + shim.implicitWidth : sumIcon.width + 8 + sum.implicitWidth)
+                                             + (ac.hasHistory ? 22 : 0)
+            PanaceaClaudeCritter {
+                id: critter
+                visible: ac.live
+                x: head.lx; anchors.verticalCenter: parent.verticalCenter
+                px: 2; mood: ac.mood
+            }
+            PanaceaClaudeShimmer {
+                id: shim
+                visible: ac.live
+                x: critter.x + critter.width + 10
+                width: Math.min(implicitWidth + 2, metaRow.x - x - 10); height: 20
+                anchors.verticalCenter: parent.verticalCenter
+                sys: ac.sys; text: ac.actionText; size: ac.t.tLabel
+                running: ac.mood !== "waiting"
+                // v57: hovered, the letters go white and the band through them turns dark grey
+                readonly property bool hot: headMa.containsMouse
+                base: hot ? ac.t.fg : Qt.rgba(1, 1, 1, 0.42)
+                glow: hot ? Qt.rgba(0.30, 0.30, 0.30, 1) : "#ffffff"
+                rest: hot ? ac.t.fg : Qt.rgba(1, 1, 1, 0.75)
+            }
+            PkIcon {
+                id: sumIcon
+                visible: !ac.live
+                x: head.lx; anchors.verticalCenter: parent.verticalCenter
+                sys: ac.sys; name: "check"; size: ac.t.iXs - 1; color: headMa.containsMouse ? ac.t.fg : ac.t.muted
+                Behavior on color { ColorAnimation { duration: ac.t.dFast } }
+            }
+            Text {
+                id: sum
+                visible: !ac.live
+                x: sumIcon.x + sumIcon.width + 8; anchors.verticalCenter: parent.verticalCenter
+                width: Math.min(implicitWidth, head.width - x - 34)
+                elide: Text.ElideRight; textFormat: Text.StyledText
+                readonly property string grey: "<font color=\"" + ac.t.muted + "\">"
+                text: "Worked" + (ac.elapsed >= 0 ? " " + Steps.fmt(ac.elapsed) : "")
+                      + (ac.metaText ? grey + " · " + ac.metaText + "</font>" : "")
+                      + (ac.nErr > 0 ? grey + " · </font><font color=\"" + ac.t.accentText + "\">●</font>" + grey + " " + ac.nErr
+                                       + (ac.nErr === 1 ? " problem" : " problems") + "</font>" : "")
+                color: headMa.containsMouse ? ac.t.fg : ac.t.soft
+                Behavior on color { ColorAnimation { duration: ac.t.dFast } }
+                font { family: ac.t.font; pixelSize: ac.t.tLabel }
+            }
+            Row {
+                id: metaRow
+                visible: ac.live
+                anchors.right: ac.hasHistory ? chev.left : head.right; anchors.rightMargin: ac.hasHistory ? 8 : 8
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 6
+                // live: only a faint time, and a tiny red dot if something failed (counts: summary / opened)
+                Rectangle { visible: ac.nErr > 0; width: 5; height: 5; radius: 2.5; color: ac.t.accent; anchors.verticalCenter: parent.verticalCenter }
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: ac.elapsed >= 0
+                    text: Steps.fmt(ac.elapsed)
+                    color: ac.t.faint; font { family: ac.t.font; pixelSize: ac.t.tCaption }
+                }
+            }
+            PkIcon {
+                id: chev
+                visible: ac.hasHistory
+                x: ac.live || ac.boxed ? head.width - width - 8 : head.contentW + 22 - width - 11
+                anchors.verticalCenter: parent.verticalCenter
+                sys: ac.sys; name: "caret-right"; size: ac.t.iXs - 2
+                color: headMa.containsMouse ? ac.t.fg : ac.t.muted
+                rotation: ac.open ? 90 : 0
+                Behavior on rotation { NumberAnimation { duration: ac.t.dBase; easing.type: Easing.OutCubic } }
+            }
+            MouseArea {
+                id: headMa
+                anchors.fill: parent; hoverEnabled: true
+                enabled: ac.hasHistory
+                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: ac.open = !ac.open
+            }
+        }
+
+        // ---- the latest remark Claude made while working: the line's caption (dim). Its remarks
+        // belong to the work, not the conversation; only the final reply is a message.
+        Item {
+            visible: false   // v54: no caption - every remark is a message in the thread already
+            width: parent.width; height: visible ? capText.implicitHeight + 6 : 0
+            Text {
+                id: capText
+                x: head.lx + 32; y: -2
+                width: parent.width - x - 14
+                text: ac.m.note.replace(/\s+/g, " ").trim()
+                textFormat: Text.PlainText; wrapMode: Text.NoWrap; maximumLineCount: 1; elide: Text.ElideRight   // v53: one line
+                color: ac.t.muted; font { family: ac.t.font; pixelSize: ac.t.tCaption }
+                lineHeight: 1.1
+            }
+        }
+        // ---- subagents working in parallel (2+): each its own nested live line
+        Column {
+            visible: ac.live && !ac.open && !ac.plan && ac.m.running.length > 1
+            x: 8; width: parent.width - 16; spacing: 4
+            Repeater {
+                model: ac.live && !ac.open && !ac.plan && ac.m.running.length > 1 ? ac.m.running : []
+                delegate: PanaceaClaudeAgent {
+                    required property var modelData
+                    width: parent.width; sys: ac.sys; a: modelData; r: Math.max(8, ac.r - 8)
+                    started: ac.started; now: ac.now
+                }
+            }
+        }
+
+        // ---- the plan: 2-4 phases, the live one marked; opened, each with its tool calls
+        Column {
+            visible: ac.plan && (ac.live || ac.open)
+            width: parent.width; spacing: 2
+            Repeater {
+                model: ac.plan && (ac.live || ac.open) ? ac.m.phases : []
+                delegate: Column {
+                    id: phase
+                    required property var modelData
+                    required property int index
+                    readonly property string st: modelData.status
+                    readonly property bool now: ac.live && st === "in_progress"
+                    width: parent.width; spacing: 0
+                    Item {
+                        width: parent.width; height: 24
+                        Item {
+                            x: 4; width: 16; height: parent.height
+                            PkIcon {
+                                anchors.centerIn: parent
+                                visible: phase.st === "completed" || (!ac.live && phase.st !== "pending")
+                                sys: ac.sys; name: "check"; size: ac.t.iXs - 1; color: ac.t.soft
+                            }
+                            Rectangle {
+                                anchors.centerIn: parent
+                                visible: phase.now
+                                width: 10; height: 10; radius: 5; color: ac.t.on
+                            }
+                            Rectangle {
+                                anchors.centerIn: parent
+                                visible: phase.st === "pending" || (ac.live && phase.st !== "completed" && !phase.now)
+                                width: 7; height: 7; radius: 3.5; color: ac.t.dotOff
+                            }
+                        }
+                        Text {
+                            id: phTitle
+                            x: 26; anchors.verticalCenter: parent.verticalCenter
+                            width: Math.min(implicitWidth, parent.width - x - phMeta.width - 70)
+                            elide: Text.ElideRight; textFormat: Text.PlainText
+                            text: phase.modelData.title
+                            color: phase.now ? ac.t.fg : phase.st === "completed" || !ac.live ? ac.t.soft : ac.t.faint
+                            font { family: ac.t.font; pixelSize: ac.t.tLabel; weight: phase.now ? Font.DemiBold : Font.Normal }
+                        }
+                        Rectangle {      // a phase run by a subagent: an "agent" tag
+                            visible: phase.modelData.agents > 0
+                            anchors.left: phTitle.right; anchors.leftMargin: 8; anchors.verticalCenter: parent.verticalCenter
+                            width: tagRow.implicitWidth; height: 16
+                            color: "transparent"
+                            Row {
+                                id: tagRow; anchors.centerIn: parent; spacing: 4
+                                PkIcon { sys: ac.sys; name: "robot"; size: 11; color: ac.t.soft; anchors.verticalCenter: parent.verticalCenter }
+                                Text { text: "agent"; color: ac.t.soft; anchors.verticalCenter: parent.verticalCenter
+                                       font { family: ac.t.font; pixelSize: ac.t.tCaption - 1 } }
+                            }
+                        }
+                        Row {
+                            id: phMeta
+                            anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter
+                            spacing: 6
+                            Rectangle { visible: phase.modelData.err > 0; width: 6; height: 6; radius: 3; color: ac.t.accent; anchors.verticalCenter: parent.verticalCenter }
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: phase.modelData.n > 0
+                                text: phase.modelData.n + (phase.modelData.n === 1 ? " step" : " steps")
+                                color: ac.t.faint; font { family: ac.t.font; pixelSize: ac.t.tCaption }
+                            }
+                        }
+                    }
+                    Column {
+                        visible: ac.open && phase.modelData.items.length > 0
+                        x: 22; width: parent.width - 26; spacing: 0
+                        Repeater {
+                            model: ac.open ? phase.modelData.items : []
+                            delegate: Loader {
+                                required property var modelData
+                                width: parent.width
+                                sourceComponent: modelData.agent ? agentRow : modelData.note ? noteRow : toolRow
+                                property var item0: modelData
+                            }
+                        }
+                        Item { width: 1; height: 4 }
+                    }
+                }
+            }
+        }
+
+        // ---- no plan: the history, opened under the line
+        Column {
+            visible: ac.open && !ac.plan
+            x: 4; width: parent.width - 8; spacing: 0
+            Repeater {
+                model: ac.open && !ac.plan ? ac.m.main : []
+                delegate: Loader {
+                    required property var modelData
+                    width: parent.width
+                    sourceComponent: modelData.agent ? agentRow : modelData.note ? noteRow : toolRow
+                    property var item0: modelData
+                }
+            }
+        }
+    }
+
+    Component {
+        id: toolRow
+        PanaceaClaudeTool { sys: ac.sys; step: parent ? parent.item0.step : ({}); r: Math.max(8, ac.r - 8); width: parent ? parent.width : 0 }
+    }
+    Component {      // an interim remark, dim, inside the work (as modern harnesses show them)
+        id: noteRow
+        Item {
+            width: parent ? parent.width : 0
+            height: noteMd.height + 6
+            PanaceaClaudeText {
+                id: noteMd
+                x: 24; y: 3; width: parent.width - 30
+                sys: ac.sys; r: 8; size: 12
+                fg: ac.t.muted
+                imageOpener: ac.imageOpener
+                text: parent.parent ? String(parent.parent.item0.note.t || "") : ""
+            }
+        }
+    }
+    Component {
+        id: agentRow
+        PanaceaClaudeAgent { sys: ac.sys; a: parent ? parent.item0.agent : ({ step: {}, kids: [] }); r: Math.max(8, ac.r - 8)
+                             started: ac.started; now: ac.now; width: parent ? parent.width : 0 }
+    }
+}
+'''
+
+V49_PanaceaClaudeShelf_qml = r'''import QtQuick
+import Quickshell.Widgets
+
+// written by chat-patch.py (panacea-claude-bridge)
+// The chat's pictures on a shelf above the message box: every image in the conversation as a
+// thumbnail; a click opens it over the thread (the box and the shelf stay). The one on show is
+// lit, the rest dimmed. × puts the shelf away (and closes the picture).
+Rectangle {
+    id: sf
+    property var sys
+    readonly property var t: sys.pk
+    property var images: []
+    property int current: -1
+    property real r: 20
+    signal picked(int index)
+    signal closed()
+    color: t.surfaceLow
+    radius: r
+    onCurrentChanged: if (current >= 0) strip.positionViewAtIndex(current, ListView.Contain)
+
+    Row {
+        id: count
+        x: 14; anchors.verticalCenter: parent.verticalCenter; spacing: 6
+        PkIcon { sys: sf.sys; name: "images"; size: sf.t.iXs; color: sf.t.muted; anchors.verticalCenter: parent.verticalCenter }
+        Text { text: sf.images.length; color: sf.t.muted; anchors.verticalCenter: parent.verticalCenter
+               font { family: sf.t.font; pixelSize: sf.t.tCaption } }
+    }
+    ListView {
+        id: strip
+        anchors.left: count.right; anchors.leftMargin: 10
+        anchors.right: closeBtn.left; anchors.rightMargin: 8
+        anchors.verticalCenter: parent.verticalCenter
+        height: 44
+        orientation: ListView.Horizontal
+        spacing: 6; clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        model: sf.images
+        delegate: ClippingRectangle {
+            required property var modelData
+            required property int index
+            width: 54; height: 44
+            radius: Math.max(6, sf.r - 12)
+            color: sf.t.surface
+            opacity: sf.current < 0 || index === sf.current || thMa.containsMouse ? 1 : 0.5
+            Behavior on opacity { NumberAnimation { duration: sf.t.dFast } }
+            Image {
+                anchors.fill: parent
+                source: modelData.url
+                fillMode: Image.PreserveAspectCrop
+                sourceSize: Qt.size(120, 100)
+                asynchronous: true; cache: true
+            }
+            MouseArea { id: thMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: sf.picked(index) }
+        }
+    }
+    Rectangle {
+        id: closeBtn
+        anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter
+        width: 30; height: 30; radius: 15
+        color: "transparent"
+        PkIcon { anchors.centerIn: parent; sys: sf.sys; name: "x"; size: sf.t.iXs + 1; active: closeMa.containsMouse
+                 color: closeMa.containsMouse ? sf.t.fg : sf.t.muted }
+        MouseArea { id: closeMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                    onClicked: sf.closed() }
+    }
+}
+'''
+
+V49_PanaceaClaudeViewer_qml = r'''import QtQuick
+import Quickshell
+
+// written by chat-patch.py (panacea-claude-bridge)
+// A picture from the chat, over the thread only: the island keeps its size, the message box and
+// the shelf stay. "4 / 5 · Claude · 13:48", zoom, copy, open in its app, ×.
+// v56: a carousel. The pictures before and after peek in at the sides (just their tips; hover
+// nudges one in, a click goes to it). Two fingers sideways on the touchpad, or a mouse drag,
+// move the strip under your fingers; letting go settles on the nearest picture. ← → too.
+// A click on the picture opens it in the picture viewer; a double click or Ctrl+wheel zooms.
+// × / Esc closes it: the chat is where you left it.
+Rectangle {
+    id: vw
+    property var sys
+    readonly property var t: sys.pk
+    property var images: []
+    property int index: 0
+    readonly property int n: images.length
+    readonly property var cur: images[index] || ({ url: "" })
+    readonly property string local: String(cur.url || "").indexOf("file://") === 0 ? decodeURI(String(cur.url).slice(7)) : ""
+    signal closed()
+    signal moved(int index)
+    color: sys ? sys.colBg : "black"
+    property real zoom: 1                 // 1 = fit
+    property real cursor: index           // where the strip is, in pictures (fractional while moving)
+    property bool dragging: false
+    property int hoverSide: 0             // -1 / 1: the pointer is on a side tip
+    property Item curImg: null
+    onIndexChanged: { zoom = 1; if (!anim.running && !dragging) cursor = index; }
+    function setZoom(z) { vw.zoom = Math.max(1, Math.min(6, z)); }
+    function openIt() { Quickshell.execDetached(["xdg-open", String(vw.cur.url)]); }
+    function go(target) {
+        target = Math.max(0, Math.min(n - 1, target));
+        anim.stop(); anim.goal = target; anim.from = vw.cursor; anim.to = target;
+        anim.duration = Math.max(180, Math.min(340, 340 * Math.abs(target - vw.cursor)));
+        anim.start();
+    }
+    function step(d) { if (n > 1) go(index + d); }
+    NumberAnimation {
+        id: anim
+        property int goal: 0
+        target: vw; property: "cursor"; easing.type: Easing.OutCubic
+        onFinished: { if (goal !== vw.index) vw.moved(goal); vw.cursor = vw.index; }
+    }
+
+    // the strip follows the fingers; past the first / last picture it only gives a little
+    property real raw: 0
+    property real vel: 0
+    function rubber(x) { return 0.12 * (1 - Math.exp(-x * 4)); }
+    function dragBy(px) {
+        if (!dragging) { anim.stop(); dragging = true; raw = cursor; }
+        var d = -px / stage.stepW;
+        raw = Math.max(index - 1, Math.min(index + 1, raw + d));
+        raw = Math.max(-1, Math.min(n, raw));
+        cursor = raw < 0 ? -rubber(-raw) : raw > n - 1 ? n - 1 + rubber(raw - n + 1) : raw;
+        vel = d;
+    }
+    function settle() {
+        if (!dragging) return;
+        dragging = false;
+        var d = cursor - index, tgt = index;
+        if (d > 0.18 || (d > 0.04 && vel > 0.012)) tgt = index + 1;
+        else if (d < -0.18 || (d < -0.04 && vel < -0.012)) tgt = index - 1;
+        go(tgt);
+    }
+    Timer { id: settleT; interval: 110; onTriggered: vw.settle() }
+
+    property bool copied: false
+    Timer { id: copiedT; interval: 1300; onTriggered: vw.copied = false }
+    function copyImage() {
+        if (vw.local) Quickshell.execDetached(["sh", "-c", 'wl-copy --type "$(file -b --mime-type "$1")" < "$1"', "_", vw.local]);
+        else Quickshell.execDetached(["sh", "-c", 'curl -sL "$1" | wl-copy', "_", String(vw.cur.url)]);
+        vw.copied = true; copiedT.restart();
+    }
+    Keys.onPressed: e => {
+        if (e.key === Qt.Key_Left) { vw.step(-1); e.accepted = true; }
+        else if (e.key === Qt.Key_Right) { vw.step(1); e.accepted = true; }
+        else if (e.key === Qt.Key_Escape) { vw.closed(); e.accepted = true; }
+        else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) { vw.openIt(); e.accepted = true; }
+        else if (e.key === Qt.Key_Plus || e.key === Qt.Key_Equal) { vw.setZoom(vw.zoom * 1.5); e.accepted = true; }
+        else if (e.key === Qt.Key_Minus) { vw.setZoom(vw.zoom / 1.5); e.accepted = true; }
+        else if (e.key === Qt.Key_0) { vw.zoom = 1; e.accepted = true; }
+        else if ((e.modifiers & Qt.ControlModifier) && e.key === Qt.Key_C) { vw.copyImage(); e.accepted = true; }
+    }
+
+    // the bar: where you are, and what you can do with it
+    Item {
+        id: bar
+        width: parent.width; height: 34
+        Text {
+            anchors.verticalCenter: parent.verticalCenter; x: 2
+            width: parent.width - tools.width - 12; elide: Text.ElideRight
+            textFormat: Text.StyledText
+            text: "<b>" + (Math.round(Math.max(0, Math.min(vw.n - 1, vw.cursor))) + 1) + "</b><font color=\"" + vw.t.muted + "\"> / " + vw.n
+                  + (vw.cur.who ? " · " + vw.cur.who : "") + (vw.cur.time ? " · " + vw.cur.time : "") + "</font>"
+            color: vw.t.fg; font { family: vw.t.font; pixelSize: vw.t.tLabel }
+        }
+        Row {
+            id: tools
+            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+            spacing: 2
+            Repeater {
+                model: [{ i: vw.zoom > 1 ? "magnifying-glass-minus" : "magnifying-glass-plus", a: "zoom" },
+                        { i: vw.copied ? "check" : "copy", a: "copy" },
+                        { i: "arrow-square-out", a: "open" },
+                        { i: "x", a: "close" }]
+                delegate: Rectangle {
+                    required property var modelData
+                    width: 30; height: 30; radius: 15
+                    color: "transparent"
+                    PkIcon { anchors.centerIn: parent; sys: vw.sys; name: modelData.i; size: vw.t.iSm; active: bMa.containsMouse
+                             color: bMa.containsMouse ? vw.t.fg : vw.t.soft }
+                    MouseArea {
+                        id: bMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            var a = parent.modelData.a;
+                            if (a === "zoom") vw.zoom = vw.zoom > 1 ? 1 : 2;
+                            else if (a === "copy") vw.copyImage();
+                            else if (a === "open") vw.openIt();
+                            else vw.closed();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Item {
+        id: stage
+        anchors.top: bar.bottom; anchors.topMargin: 8
+        anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+        clip: true
+        readonly property real peek: vw.n > 1 ? 22 : 0      // how much of a neighbour shows
+        readonly property real gap: 10
+        readonly property real boxW: width - 2 * (peek + gap)
+        readonly property real stepW: Math.max(1, boxW + gap)
+        property real nudgeL: vw.hoverSide < 0 ? 14 : 0
+        property real nudgeR: vw.hoverSide > 0 ? 14 : 0
+        Behavior on nudgeL { SpringAnimation { spring: 4; damping: 0.32; epsilon: 0.2 } }
+        Behavior on nudgeR { SpringAnimation { spring: 4; damping: 0.32; epsilon: 0.2 } }
+
+        Repeater {
+            model: vw.n
+            delegate: Flickable {
+                id: cell
+                required property int index
+                readonly property real d: index - vw.cursor                 // signed distance in pictures
+                readonly property real ad: Math.min(1, Math.abs(d))
+                readonly property bool isCur: index === vw.index
+                readonly property bool near: Math.abs(d) < 1.6
+                readonly property bool hov: (vw.hoverSide < 0 && index === vw.index - 1) || (vw.hoverSide > 0 && index === vw.index + 1)
+                visible: near
+                width: stage.boxW; height: stage.height
+                x: stage.peek + stage.gap + d * stage.stepW
+                   + (index === vw.index - 1 ? stage.nudgeL : index === vw.index + 1 ? -stage.nudgeR : 0)
+                opacity: hov ? 0.85 : 1 - 0.6 * ad
+                Behavior on opacity { enabled: !vw.dragging && !anim.running; NumberAnimation { duration: vw.t.dFast } }
+                scale: 1 - 0.05 * ad
+                clip: isCur && vw.zoom > 1
+                interactive: isCur && vw.zoom > 1
+                contentWidth: Math.max(width, img.width); contentHeight: Math.max(height, img.height)
+                boundsBehavior: Flickable.StopAtBounds
+                Component.onCompleted: if (isCur) vw.curImg = img
+                onIsCurChanged: if (isCur) vw.curImg = img
+                Image {
+                    id: img
+                    source: cell.near ? ((vw.images[cell.index] || {}).url || "") : ""
+                    asynchronous: true; cache: true; smooth: true; mipmap: true
+                    fillMode: Image.PreserveAspectFit
+                    readonly property real natW: implicitWidth > 0 ? implicitWidth : 1
+                    readonly property real natH: implicitHeight > 0 ? implicitHeight : 1
+                    readonly property real fit: Math.min(cell.width / natW, cell.height / natH, 2)
+                    readonly property real zf: cell.isCur ? vw.zoom : 1
+                    width: natW * fit * zf; height: natH * fit * zf
+                    // neighbours lean toward the middle so their tip shows; centred when current
+                    x: zf > 1 ? Math.max(0, (cell.width - width) / 2)
+                             : (cell.width - width) * (0.5 - 0.5 * Math.max(-1, Math.min(1, cell.d)))
+                    y: Math.max(0, (cell.height - height) / 2)
+                    opacity: status === Image.Ready ? 1 : 0
+                    Behavior on opacity { NumberAnimation { duration: vw.t.dBase } }
+                }
+                Text {
+                    anchors.centerIn: parent
+                    visible: cell.isCur && img.status === Image.Error
+                    text: "can't show this"; color: vw.t.muted
+                    font { family: vw.t.font; pixelSize: vw.t.tLabel }
+                }
+                MouseArea {   // zoomed in: drag pans (the Flickable), double click / Ctrl+wheel zoom
+                    enabled: cell.isCur && vw.zoom > 1
+                    width: cell.contentWidth; height: cell.contentHeight
+                    onDoubleClicked: vw.zoom = 1
+                    onClicked: vw.forceActiveFocus()
+                    onWheel: w => {
+                        if (w.modifiers & Qt.ControlModifier) { vw.setZoom(vw.zoom * (w.angleDelta.y > 0 ? 1.2 : 1 / 1.2)); w.accepted = true; }
+                        else w.accepted = false;
+                    }
+                }
+            }
+        }
+
+        // at fit size: swipe / drag / click / double click, over the whole stage
+        MouseArea {
+            id: touch
+            anchors.fill: parent
+            enabled: vw.zoom <= 1
+            property real px: 0
+            property real lastX: 0
+            property bool moved: false
+            property int axis: 0                 // per touchpad gesture: 1 sideways, 2 up/down
+            Timer { id: clickT; interval: 230; onTriggered: vw.openIt() }
+            function onPicture(mx, my) {
+                var im = vw.curImg;
+                if (!im || im.status !== Image.Ready) return false;
+                var p = im.mapFromItem(touch, mx, my);
+                return p.x >= 0 && p.y >= 0 && p.x <= im.width && p.y <= im.height;
+            }
+            cursorShape: containsMouse && onPicture(mouseX, mouseY) ? Qt.PointingHandCursor : Qt.ArrowCursor
+            hoverEnabled: true
+            onPressed: m => { px = m.x; lastX = m.x; moved = false; vw.forceActiveFocus(); }
+            onPositionChanged: m => {
+                if (!pressed) return;
+                if (!moved && Math.abs(m.x - px) > 6) moved = true;
+                if (moved) { vw.dragBy(m.x - lastX); lastX = m.x; }
+            }
+            onReleased: { if (moved) vw.settle(); }
+            onClicked: m => { if (!moved && onPicture(m.x, m.y)) clickT.restart(); }
+            onDoubleClicked: m => { clickT.stop(); if (onPicture(m.x, m.y)) vw.zoom = 2.5; }
+            onWheel: w => {
+                if (w.modifiers & Qt.ControlModifier) { vw.setZoom(vw.zoom * (w.angleDelta.y > 0 ? 1.2 : 1 / 1.2)); w.accepted = true; return; }
+                var dx = w.pixelDelta.x !== 0 || w.pixelDelta.y !== 0 ? w.pixelDelta.x : w.angleDelta.x / 4;
+                var dy = w.pixelDelta.x !== 0 || w.pixelDelta.y !== 0 ? w.pixelDelta.y : w.angleDelta.y / 4;
+                if (!settleT.running && !vw.dragging) axis = Math.abs(dx) >= Math.abs(dy) ? 1 : 2;
+                if (axis === 1 && vw.n > 1) { vw.dragBy(dx); settleT.restart(); w.accepted = true; }
+                else if (axis === 2) { settleT.restart(); w.accepted = true; }
+                else w.accepted = false;
+            }
+        }
+
+        // the neighbours' tips: hover nudges one in, a click goes there
+        Repeater {
+            model: vw.n > 1 ? [-1, 1] : []
+            delegate: MouseArea {
+                required property var modelData
+                readonly property bool has: vw.index + modelData >= 0 && vw.index + modelData < vw.n
+                visible: has && vw.zoom <= 1
+                x: modelData < 0 ? 0 : stage.width - width
+                width: stage.peek + stage.gap; height: stage.height
+                hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                onContainsMouseChanged: vw.hoverSide = containsMouse ? modelData : (vw.hoverSide === modelData ? 0 : vw.hoverSide)
+                onVisibleChanged: if (!visible && vw.hoverSide === modelData) vw.hoverSide = 0
+                onClicked: vw.step(modelData)
+                onWheel: w => { w.accepted = false; }
+            }
+        }
+    }
+}
+'''
+
+V49_PanaceaClaudePicker_qml = r'''import QtQuick
+import "PkIcons.js" as Icons
+
+// written by chat-patch.py (panacea-claude-bridge)
+// The / picker above the message box, in one of two styles (Settings > Claude > Chat):
+//   rich    a short list (5 rows) and a pane explaining the picked command, with how to use it
+//   simple  one grouped list: Commands, then Skills, the matched letters underlined, a source
+//           tag on each row, "7 of 76" and the keys at the bottom
+// After a command with fixed choices (/model, /effort, /fast ...) both turn into chips.
+Rectangle {
+    id: pk
+    property var sys
+    readonly property var t: sys.pk
+    property string style: "rich"
+    property var picks: []            // [{name, description, argumentHint, group: local|command|skill}]
+    property int index: 0
+    property string query: ""
+    property int total: 0
+    property var arg: null            // { cmd, choices, sel, desc } when picking an argument
+    property real r: 20
+    signal hovered(int i)
+    signal chosen(int i)
+    signal argChosen(int i)
+    readonly property var cur: picks[index] || null
+    readonly property real inset: Math.max(6, r - 14)
+    color: sys ? sys.pk.raised : "black"   // solid: nothing shows through (the kit's raised)
+    radius: r
+    implicitHeight: arg ? argBox.implicitHeight + 2 * inset + 4
+                  : style === "simple" ? simpleBox.implicitHeight + 2 * inset
+                  : Math.max(132, Math.min(5, picks.length) * 30 + 28) + 2 * inset
+
+    function tagOf(c) { return c.group === "local" ? "local" : c.group === "skill" ? "skill" : "built-in"; }
+    function iconOf(c) {
+        var m = { clear: "broom", "new": "broom", model: "cpu", stop: "stop", compact: "arrows-in-simple", context: "gauge",
+                  usage: "gauge", cost: "coins", resume: "clock-counter-clockwise", review: "magnifying-glass",
+                  "security-review": "shield-check", "code-review": "magnifying-glass", memory: "brain", mcp: "plugs",
+                  config: "sliders-horizontal", color: "palette", effort: "lightning", fast: "lightning", recap: "list-checks",
+                  "deep-research": "globe", doctor: "shield-check", init: "file-text" };
+        return m[c.name] || (c.group === "skill" ? "sparkle" : "terminal-window");
+    }
+    // v51: the icon as a glyph - a plain Text, so moving the selection only flips its colour
+    // (PkIcon fades its colour, and mid-fade it vanished on the white row: the flicker)
+    // v62: Fluent (the kit's PkIcons.js; Phosphor names map through byPhosphor), the Regular 20 master
+    function glyph(c) { var n = pk.iconOf(c), e = Icons.icons[Icons.byPhosphor[n] || n]; return e ? String.fromCodePoint(e.r[20]) : ""; }
+    // "/review" with the typed letters underlined
+    function nameHtml(c) {
+        var n = String(c.name), q = pk.query, i = q ? n.toLowerCase().indexOf(q) : -1;
+        function e(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;"); }
+        return "/" + (i < 0 ? e(n) : e(n.slice(0, i)) + "<u>" + e(n.slice(i, i + q.length)) + "</u>" + e(n.slice(i + q.length)));
+    }
+    function scrollTo() {
+        if (pk.style === "simple") { for (var r = 0; r < rows.length; r++) if (rows[r].i === pk.index) { simpleList.positionViewAtIndex(r, ListView.Contain); break; } }
+        else richList.positionViewAtIndex(pk.index, ListView.Contain);
+    }
+    onIndexChanged: Qt.callLater(scrollTo)
+    // the simple list's rows: group headers, then their commands
+    readonly property var rows: {
+        var out = [], last = "";
+        for (var i = 0; i < picks.length; i++) {
+            var g = picks[i].group === "skill" ? "Skills" : "Commands";
+            if (g !== last) { out.push({ h: g }); last = g; }
+            out.push({ c: picks[i], i: i });
+        }
+        return out;
+    }
+
+    // ---------------------------------------------------------------- argument chips
+    Column {
+        id: argBox
+        visible: !!pk.arg
+        x: pk.inset + 6; y: pk.inset + 2; width: pk.width - 2 * x; spacing: 9
+        Item {
+            width: parent.width; height: 16
+            Text {
+                textFormat: Text.StyledText
+                text: pk.arg ? "<b>/" + pk.arg.cmd + "</b><font color=\"" + pk.t.muted + "\"> · pick one</font>" : ""
+                color: pk.t.fg; font { family: pk.t.font; pixelSize: pk.t.tLabel }
+            }
+            Text { anchors.right: parent.right; text: "Tab cycles · ↵ picks"; color: pk.t.muted; font { family: pk.t.font; pixelSize: pk.t.tCaption } }
+        }
+        Flow {
+            width: parent.width; spacing: 6
+            Repeater {
+                model: pk.arg ? pk.arg.choices : []
+                delegate: Rectangle {
+                    required property var modelData
+                    required property int index
+                    readonly property bool on: pk.arg && index === pk.arg.sel
+                    width: chipT.implicitWidth + 16; height: 28; radius: 14
+                    color: "transparent"   // a bare word, no chip: the chosen one bold and white
+                    Text { id: chipT; anchors.centerIn: parent; text: modelData
+                           color: parent.on || chipMa.containsMouse ? pk.t.fg : pk.t.muted
+                           font { family: pk.t.font; pixelSize: pk.t.tLabel; weight: parent.on ? Font.Bold : Font.Normal } }
+                    MouseArea { id: chipMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: pk.argChosen(index) }
+                }
+            }
+        }
+        Text {
+            width: parent.width; wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
+            visible: text.length > 0
+            text: pk.arg ? pk.arg.desc : ""
+            color: pk.t.muted; font { family: pk.t.font; pixelSize: pk.t.tCaption }
+        }
+    }
+
+    // ---------------------------------------------------------------- simple: one grouped list
+    Column {
+        id: simpleBox
+        visible: !pk.arg && pk.style === "simple"
+        x: pk.inset; y: pk.inset; width: pk.width - 2 * pk.inset; spacing: 2
+        Item {
+            width: parent.width; height: 24
+            Text {
+                x: 10; anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.StyledText
+                text: pk.query ? "Matching <b><font color=\"" + pk.t.fg + "\">" + pk.query + "</font></b>" : "All commands and skills"
+                color: pk.t.muted; font { family: pk.t.font; pixelSize: pk.t.tCaption }
+            }
+            Text {
+                anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
+                text: pk.query ? pk.picks.length + " of " + pk.total : String(pk.total)
+                color: pk.t.muted; font { family: pk.t.font; pixelSize: pk.t.tCaption }
+            }
+        }
+        Item {
+          width: parent.width; height: simpleList.height
+          // v51: soft edges where the list scrolls on
+          Rectangle { z: 2; width: parent.width; height: 18; opacity: simpleList.contentY > 1 ? 1 : 0
+                      gradient: Gradient { GradientStop { position: 0; color: pk.color } GradientStop { position: 1; color: Qt.rgba(pk.color.r, pk.color.g, pk.color.b, 0) } } }
+          Rectangle { z: 2; width: parent.width; height: 18; y: parent.height - height
+                      opacity: simpleList.contentY < simpleList.contentHeight - simpleList.height - 1 ? 1 : 0
+                      gradient: Gradient { GradientStop { position: 0; color: Qt.rgba(pk.color.r, pk.color.g, pk.color.b, 0) } GradientStop { position: 1; color: pk.color } } }
+        ListView {
+            id: simpleList
+            width: parent.width
+            height: Math.min(contentHeight, 7 * 28 + 2 * 22)
+            cacheBuffer: 2000; reuseItems: true
+            clip: true; boundsBehavior: Flickable.StopAtBounds
+            model: pk.rows
+
+            delegate: Item {
+                required property var modelData
+                width: simpleList.width
+                height: modelData.h ? 22 : 28
+                Text {
+                    visible: !!modelData.h
+                    x: 10; anchors.bottom: parent.bottom; anchors.bottomMargin: 4
+                    text: modelData.h ? modelData.h.toUpperCase() : ""
+                    color: pk.t.faint; font { family: pk.t.font; pixelSize: pk.t.tCaption - 1; letterSpacing: 0.6 }
+                }
+                Rectangle {
+                    visible: !modelData.h
+                    readonly property bool on: !modelData.h && modelData.i === pk.index
+                    anchors.fill: parent; radius: 14
+                    color: "transparent"   // no white row (BUILD-SPEC): the picked one is bold and white
+                    Text { id: sIc; x: 10; anchors.verticalCenter: parent.verticalCenter; width: pk.t.iXs; height: pk.t.iXs
+                           horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                           text: modelData.c ? pk.glyph(modelData.c) : ""; font { family: pk.t.iconReg; pixelSize: pk.t.iXs }
+                           color: parent.on ? pk.t.fg : pk.t.soft }
+                    Text { id: sName; x: 32; anchors.verticalCenter: parent.verticalCenter
+                           textFormat: Text.StyledText; text: modelData.c ? pk.nameHtml(modelData.c) : ""
+                           color: parent.on ? pk.t.fg : pk.t.soft
+                           font { family: pk.t.font; pixelSize: pk.t.tLabel; weight: parent.on ? Font.Bold : Font.Normal } }
+                    Text { anchors.left: sName.right; anchors.leftMargin: 10; anchors.right: sTag.left; anchors.rightMargin: 10
+                           anchors.verticalCenter: parent.verticalCenter; elide: Text.ElideRight; maximumLineCount: 1
+                           text: modelData.c ? String(modelData.c.description || "") + (modelData.c.argumentHint ? " · " + modelData.c.argumentHint : "") : ""
+                           textFormat: Text.PlainText
+                           color: parent.on ? pk.t.soft : pk.t.muted; font { family: pk.t.font; pixelSize: pk.t.tCaption } }
+                    Text { id: sTag; anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
+                           text: modelData.c ? pk.tagOf(modelData.c) : ""
+                           color: parent.on ? pk.t.muted : pk.t.faint; font { family: pk.t.font; pixelSize: pk.t.tCaption } }
+                    MouseArea { anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onPositionChanged: if (!parent.on) pk.hovered(modelData.i); onClicked: pk.chosen(modelData.i) }
+                }
+            }
+        }
+        }
+        Row {
+            x: 10; height: 24; spacing: 14
+            Repeater {
+                model: [["↑↓", "move"], ["Tab", "complete"], ["↵", "insert"], ["Esc", "keep typing"]]
+                delegate: Text {
+                    required property var modelData
+                    anchors.verticalCenter: parent.verticalCenter
+                    textFormat: Text.StyledText
+                    text: "<font color=\"" + pk.t.soft + "\">" + modelData[0] + "</font> " + modelData[1]
+                    color: pk.t.faint; font { family: pk.t.font; pixelSize: pk.t.tCaption }
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- rich: short list + explanation
+    Item {
+        id: richBox
+        visible: !pk.arg && pk.style !== "simple"
+        x: pk.inset; y: pk.inset; width: pk.width - 2 * pk.inset; height: pk.height - 2 * pk.inset
+        Item {
+            id: richLeft
+            width: Math.round(parent.width * 0.48); height: parent.height
+            Item {
+                width: parent.width; height: 24
+                Text { x: 10; anchors.verticalCenter: parent.verticalCenter; text: "/" + pk.query
+                       color: pk.t.muted; font { family: pk.t.font; pixelSize: pk.t.tCaption } }
+                Text { anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
+                       text: pk.picks.length + " of " + pk.total; color: pk.t.muted; font { family: pk.t.font; pixelSize: pk.t.tCaption } }
+            }
+            // v51: soft edges where the list scrolls on
+            Rectangle { z: 2; y: richList.y; width: parent.width; height: 18; opacity: richList.contentY > 1 ? 1 : 0
+                        gradient: Gradient { GradientStop { position: 0; color: pk.color } GradientStop { position: 1; color: Qt.rgba(pk.color.r, pk.color.g, pk.color.b, 0) } } }
+            Rectangle { z: 2; width: parent.width; height: 18; y: richList.y + richList.height - height
+                        opacity: richList.contentY < richList.contentHeight - richList.height - 1 ? 1 : 0
+                        gradient: Gradient { GradientStop { position: 0; color: Qt.rgba(pk.color.r, pk.color.g, pk.color.b, 0) } GradientStop { position: 1; color: pk.color } } }
+            ListView {
+                id: richList
+                y: 26; width: parent.width; height: parent.height - 26
+                clip: true; boundsBehavior: Flickable.StopAtBounds
+                cacheBuffer: 2000; reuseItems: true
+                model: pk.picks
+
+                delegate: Rectangle {
+                    required property var modelData
+                    required property int index
+                    readonly property bool on: index === pk.index
+                    width: richList.width; height: 30; radius: 15
+                    color: "transparent"   // no white row (BUILD-SPEC): the picked one is bold and white
+                    Text { x: 10; anchors.verticalCenter: parent.verticalCenter; width: pk.t.iXs; height: pk.t.iXs
+                           horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                           text: pk.glyph(modelData); font { family: pk.t.iconReg; pixelSize: pk.t.iXs }
+                           color: parent.on ? pk.t.fg : pk.t.soft }
+                    Text { x: 32; anchors.verticalCenter: parent.verticalCenter
+                           width: parent.width - x - rTag.implicitWidth - 18; elide: Text.ElideRight
+                           textFormat: Text.StyledText; text: pk.nameHtml(modelData)
+                           color: parent.on ? pk.t.fg : pk.t.soft
+                           font { family: pk.t.font; pixelSize: pk.t.tLabel; weight: parent.on ? Font.Bold : Font.Normal } }
+                    Text { id: rTag; anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
+                           visible: modelData.group === "skill"; text: "skill"
+                           color: parent.on ? pk.t.muted : pk.t.faint; font { family: pk.t.font; pixelSize: pk.t.tCaption } }
+                    MouseArea { anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onPositionChanged: if (!parent.on) pk.hovered(index); onClicked: pk.chosen(index) }
+                }
+            }
+        }
+        Rectangle {      // what the picked one does
+            x: richLeft.width + 8; width: parent.width - x; height: parent.height
+            radius: Math.max(8, pk.r - pk.inset)
+            color: pk.t.surface
+            clip: true
+            Column {
+                x: 12; y: 10; width: parent.width - 24; spacing: 6
+                Text { width: parent.width; elide: Text.ElideRight; text: pk.cur ? "/" + pk.cur.name : ""
+                       color: pk.t.fg; font { family: pk.t.font; pixelSize: pk.t.tEmph; weight: Font.DemiBold } }
+                Text { width: parent.width; elide: Text.ElideRight
+                       text: pk.cur ? pk.tagOf(pk.cur) + (pk.cur.argumentHint ? " · takes " + (/^[\[<]/.test(pk.cur.argumentHint) ? "arguments" : pk.cur.argumentHint) : "") : ""
+                       color: pk.t.muted; font { family: pk.t.font; pixelSize: pk.t.tCaption } }
+                Text { width: parent.width; wrapMode: Text.Wrap; maximumLineCount: pk.cur && pk.cur.argumentHint ? 3 : 5; elide: Text.ElideRight
+                       textFormat: Text.PlainText; text: pk.cur ? String(pk.cur.description || "") : ""
+                       color: pk.t.soft; lineHeight: 1.1; font { family: pk.t.font; pixelSize: pk.t.tCaption + 1 } }
+                Rectangle {
+                    visible: !!(pk.cur && pk.cur.argumentHint)
+                    width: parent.width; height: usage.implicitHeight + 14; radius: Math.max(6, pk.r - pk.inset - 6)
+                    color: pk.t.scrim
+                    Text { id: usage; x: 9; y: 7; width: parent.width - 18; wrapMode: Text.WrapAnywhere; maximumLineCount: 2; elide: Text.ElideRight
+                           textFormat: Text.PlainText; text: pk.cur ? "/" + pk.cur.name + " " + pk.cur.argumentHint : ""
+                           color: pk.t.soft; font { family: pk.t.font; pixelSize: pk.t.tCaption } }
+                }
+            }
+        }
+    }
+}
+'''
+
+V49_PanaceaClaudeSeg_qml = r'''import QtQuick
+import "PanaceaClaudeSteps.js" as Steps
+
+// written by chat-patch.py (panacea-claude-bridge)
+// One stretch of a turn you wrote into while Claude worked: its work folded to a summary row,
+// the reply Claude gave before your message (marked "Reply"), then your message as a bubble.
+// The thread reads as the exchanges they were, not as one long run.
+Column {
+    id: sg
+    property var sys
+    property var seg: ({ steps: [], reply: "", you: { t: "", f: "" } })
+    property real boxR: 20
+    property real rInner: 14
+    property var imageOpener: null
+    readonly property var steps: seg.steps || []
+    readonly property string reply: String(seg.reply || "")
+    readonly property string you: String((seg.you || {}).t || "")
+    readonly property var files: String((seg.you || {}).f || "").split("\n").filter(function (x) { return x.length > 0; })
+    spacing: 10
+
+    PanaceaClaudeActivity {
+        visible: !empty
+        width: sg.width; sys: sg.sys; r: sg.boxR
+        imageOpener: sg.imageOpener; live: false
+        steps: sg.steps
+        secs: Steps.spanSecs(sg.steps)
+    }
+    Item {
+        visible: sg.reply.length > 0
+        width: sg.width; height: replyText.y + replyText.height + 12
+        Row {
+            visible: sg.steps.length > 0
+            spacing: 6; height: 14
+            Rectangle { width: 6; height: 6; radius: 3; color: "#d97757"; anchors.verticalCenter: parent.verticalCenter }
+            Text { text: "Reply"; color: sg.sys.pk.muted; anchors.verticalCenter: parent.verticalCenter
+                   font { family: sg.sys.fontFam; pixelSize: 11 } }
+        }
+        PanaceaClaudeText {
+            id: replyText
+            y: sg.steps.length > 0 ? 22 : 0
+            width: parent.width
+            sys: sg.sys; r: sg.rInner; imageOpener: sg.imageOpener
+            text: sg.reply
+        }
+    }
+    Flow {
+        visible: sg.files.length > 0
+        width: sg.width; spacing: 6
+        layoutDirection: Qt.RightToLeft
+        Repeater { model: sg.files
+                   delegate: PanaceaClaudeFile { required property var modelData
+                       sys: sg.sys; path: String(modelData); r: sg.rInner; imageOpener: sg.imageOpener } }
+    }
+    Item {
+        visible: sg.you.length > 0
+        width: sg.width; height: bubble.height + 12
+        Rectangle {
+            id: bubble
+            anchors.right: parent.right
+            width: msg.width + 28; height: msg.implicitHeight + 20
+            radius: sg.boxR
+            color: sg.sys.pk.bubble
+            Text { id: msg; x: 14; y: 10
+                   width: Math.min(implicitWidth, sg.width * 0.78 - 28)
+                   text: sg.you; color: sg.sys.colFg; wrapMode: Text.Wrap
+                   textFormat: Text.PlainText; font.pixelSize: 13; lineHeight: 1.15 }
+        }
+    }
+}
+'''
+
+V49_PanaceaClaudeBlock_qml = r'''import QtQuick
+import "PanaceaClaudeSteps.js" as Steps
+
+// written by chat-patch.py (panacea-claude-bridge)
+// One piece of the thread (v54): Claude's remark as a message, your message as a bubble, or the
+// tool steps between two remarks folded into one work line ("Worked · 5 steps ›"). All three
+// are always here and only the matching one shows, so a piece never gets rebuilt when it changes.
+Column {
+    id: bk
+    property var sys
+    property var b: ({ k: "" })
+    property real boxR: 20
+    property real rInner: 14
+    property var imageOpener: null
+    readonly property string kind: String(b.k || "")
+    readonly property var files: kind === "you" ? String(b.f || "").split("\n").filter(function (x) { return x.length > 0; }) : []
+    spacing: 8
+
+    PanaceaClaudeText {
+        visible: bk.kind === "text"
+        width: bk.width
+        sys: bk.sys; r: bk.rInner; imageOpener: bk.imageOpener
+        text: bk.kind === "text" ? String(bk.b.t || "") : ""
+    }
+    PanaceaClaudeActivity {
+        visible: bk.kind === "work" && !empty
+        width: bk.width; sys: bk.sys; r: bk.boxR
+        imageOpener: bk.imageOpener; live: false
+        steps: bk.kind === "work" ? (bk.b.steps || []) : []
+        secs: Steps.spanSecs(steps)
+    }
+    Flow {
+        visible: bk.files.length > 0
+        width: bk.width; spacing: 6
+        layoutDirection: Qt.RightToLeft
+        Repeater { model: bk.files
+                   delegate: PanaceaClaudeFile { required property var modelData
+                       sys: bk.sys; path: String(modelData); r: bk.rInner; imageOpener: bk.imageOpener } }
+    }
+    Item {
+        visible: bk.kind === "you"
+        width: bk.width; height: bubble.height
+        Rectangle {
+            id: bubble
+            anchors.right: parent.right
+            width: msg.width + 28; height: msg.implicitHeight + 20
+            radius: bk.boxR
+            color: bk.sys.pk.bubble
+            Text { id: msg; x: 14; y: 10
+                   width: Math.min(implicitWidth, bk.width * 0.78 - 28)
+                   text: bk.kind === "you" ? String(bk.b.t || "") : ""; color: bk.sys.colFg; wrapMode: Text.Wrap
+                   textFormat: Text.PlainText; font.pixelSize: 13; lineHeight: 1.15 }
+        }
+    }
+}
+'''
+
+V49_EXTRA = {
+    "PanaceaClaudeSteps.js": V49_PanaceaClaudeSteps_js,
+    "PanaceaClaudeShimmer.qml": V49_PanaceaClaudeShimmer_qml,
+    "PanaceaClaudeTool.qml": V49_PanaceaClaudeTool_qml,
+    "PanaceaClaudeAgent.qml": V49_PanaceaClaudeAgent_qml,
+    "PanaceaClaudeActivity.qml": V49_PanaceaClaudeActivity_qml,
+    "PanaceaClaudeShelf.qml": V49_PanaceaClaudeShelf_qml,
+    "PanaceaClaudeViewer.qml": V49_PanaceaClaudeViewer_qml,
+    "PanaceaClaudePicker.qml": V49_PanaceaClaudePicker_qml,
+    "PanaceaClaudeSeg.qml": V49_PanaceaClaudeSeg_qml,
+    "PanaceaClaudeBlock.qml": V49_PanaceaClaudeBlock_qml,
+}
+
+# the header as the earlier passes left it (UX: New chat also empties the queue), removed in v49
+UX7_HEADER = HEADER.replace('                    onClicked: { view.sys.islandChatMessages = []; view.attachments = []; }',
+                            '                    onClicked: { view.sys.islandChatMessages = []; view.attachments = []; view.queue = []; }')
+
+UX7 = [
+    (r'''    property bool restoring: false
+''',
+     r'''    property bool restoring: false
+    // ---- v49: the chat's look (Settings > Claude > Chat): approval cards dark or white, the /
+    // picker rich (list + explanation) or simple (one grouped list). Its own small file, so
+    // nothing in the shell's settings has to know about it.
+    FileView { id: chatUiFile; path: Quickshell.env("HOME") + "/.config/panacea-claude/chat-ui.json"
+               watchChanges: true; printErrors: false; blockLoading: true
+               onFileChanged: reload()
+               adapter: JsonAdapter { id: chatUi; property string cardStyle: "dark"; property string pickerStyle: "rich" } }
+    // ---- v49: every picture in the conversation, for the shelf and the viewer
+    readonly property var imgRe: /\.(png|jpe?g|gif|webp|bmp|svg)$/i
+    function urlOf(t) {
+        t = String(t);
+        if (/^[a-z][a-z0-9+.-]*:/i.test(t)) return t;
+        if (t.indexOf("~/") === 0 || t === "~") t = Quickshell.env("HOME") + t.slice(1);
+        if (t.charAt(0) === "/") return "file://" + encodeURI(t);
+        return "https://" + t;
+    }
+    // v51: one key per picture, whatever form the link took (file://, ~/, %-encoded, ?query)
+    function imgKey(u) {
+        var t = view.urlOf(String(u)).split("#")[0];
+        try { t = decodeURIComponent(t); } catch (e) { try { t = decodeURI(t); } catch (e2) {} }
+        return t.replace(/^file:\/\//, "").replace(/\?.*$/, "");
+    }
+    function isImg(u) { return view.imgRe.test(view.imgKey(u)); }
+    property var extraImages: []           // v51: pictures opened from somewhere the scan doesn't reach
+    readonly property var images: {
+        var m = view.sys.islandChatMessages, out = [], seen = {}, lastAt = 0;
+        function hhmm(at) { if (!at) return ""; var d = new Date(at); return ("0" + d.getHours()).slice(-2) + ":" + ("0" + d.getMinutes()).slice(-2); }
+        function add(u, who, at) { u = view.urlOf(u); var k = view.imgKey(u); if (seen[k] || !view.imgRe.test(k)) return; seen[k] = true; out.push({ url: u, who: who, time: hhmm(at) }); }
+        // every picture in a bit of Claude's text: ![..](..), [..](..), <path>, and bare paths / file:// URLs
+        function scan(c, at) {
+            c = String(c || ""); var rx = /!?\[[^\]\n]*\]\(<?([^)>\n]+?)>?\)/g, mm;
+            while ((mm = rx.exec(c)) !== null) add(mm[1].trim(), "Claude", at);
+            var bare = /(?:^|[\s(`'"])((?:file:\/\/|~\/|\/)[^\s`'"()<>\]]+\.(?:png|jpe?g|gif|webp|bmp|svg))(?=$|[\s`'").,;:!?\]])/gim;
+            while ((mm = bare.exec(c)) !== null) add(mm[1], "Claude", at);
+        }
+        for (var i = 0; i < m.length; i++) {
+            var x = m[i] || {}, mine = x.role === "user";
+            if (mine && x.at) lastAt = x.at;
+            var fs = x.files || [];
+            for (var j = 0; j < fs.length; j++) add(String(fs[j]), mine ? "You" : "Claude", x.at || lastAt);
+            var tl = (x.timeline || []).concat(x.cards || []);
+            for (var k = 0; k < tl.length; k++) {
+                var s = tl[k] || {};
+                if (s.k === "you" && s.f) {
+                    var ff = String(s.f).split("\n");
+                    for (var q = 0; q < ff.length; q++) add(ff[q], "You", lastAt);
+                } else if (s.k === "text") scan(s.t, lastAt);
+                var sf = s.files || [];
+                for (var q2 = 0; q2 < sf.length; q2++) add(String(sf[q2]), "Claude", lastAt);
+            }
+            if (!mine) scan(x.content, lastAt);
+        }
+        var ls = view.live.steps || [];      // the run in progress
+        for (var l = 0; l < ls.length; l++) if (ls[l] && ls[l].k === "text") scan(ls[l].t, Date.now());
+        for (var e = 0; e < view.extraImages.length; e++) add(view.extraImages[e], "Claude", 0);
+        return out;
+    }
+    property bool shelfOpen: false
+    property int viewIdx: -1               // the picture on show over the thread (-1: none)
+    onImagesChanged: if (view.viewIdx >= view.images.length) view.viewIdx = -1
+    // a picture click never leaves the chat: one the list doesn't have yet joins it, then shows
+    function openImage(u) {
+        if (!u || !view.isImg(u)) return false;
+        var k = view.imgKey(u);
+        function find() { for (var i = 0; i < view.images.length; i++) if (view.imgKey(view.images[i].url) === k) return i; return -1; }
+        var idx = find();
+        if (idx < 0) { view.extraImages = view.extraImages.concat([view.urlOf(String(u))]); idx = find(); }
+        if (idx < 0) return false;
+        view.shelfOpen = true; view.viewIdx = idx;
+        Qt.callLater(function () { viewer.forceActiveFocus(); });
+        return true;
+    }
+    function closeViewer() { view.viewIdx = -1; input.forceActiveFocus(); }
+    // ---- v49: the toolbar's model menu and context ring
+    property bool modelMenu: false
+    readonly property var models: [{ id: "opus", name: "Opus", note: "deepest, slowest" },
+                                   { id: "sonnet", name: "Sonnet", note: "fast and capable" },
+                                   { id: "haiku", name: "Haiku", note: "fastest, lightest" }]
+    readonly property string modelName: { var id = view.sys.cfg.aiModel || "opus";
+        for (var i = 0; i < view.models.length; i++) if (view.models[i].id === id) return view.models[i].name;
+        return String(id).charAt(0).toUpperCase() + String(id).slice(1); }
+    readonly property real ctxTokens: {
+        if (view.busy && view.live && view.live.ctx) return view.live.ctx;
+        var m = view.sys.islandChatMessages;
+        for (var i = m.length - 1; i >= 0; i--) if (m[i] && m[i].role === "assistant" && m[i].ctx) return m[i].ctx;
+        return 0;
+    }
+    readonly property real ctxMax: /1m/i.test(String(view.sys.cfg.aiModel || "")) ? 1000000 : 200000
+    readonly property real ctxUsed: Math.max(0, Math.min(1, view.ctxTokens / view.ctxMax))
+    property real runStarted: 0            // the run's start (bridge), for the summary's time
+    property int liveRows: 0               // remarks, your messages and cards in the live run (the rest folds)
+    // "/context" in your bubble in the red of commands
+    function slashHtml(s) {
+        function e(x) { return x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>"); }
+        var m = /^(\/[\w:.-]+)([\s\S]*)$/.exec(s);
+        return m ? '<font color="' + view.sys.pk.accentText + '">' + e(m[1]) + "</font>" + e(m[2]) : e(s);
+    }
+    // ---- v49: what kind of command it is (the picker groups and tags them)
+    readonly property var builtins: ["agents", "autocompact", "clear", "color", "compact", "config", "context", "cost", "debug", "doctor",
+        "effort", "export", "fast", "focus", "goal", "heapdump", "help", "hooks", "import", "init", "insights", "login", "logout", "mcp",
+        "memory", "model", "output-style", "permissions", "recap", "release-notes", "reload-plugins", "reload-skills", "rename", "resume",
+        "review", "rewind", "security-review", "skill-doctor", "status", "ultrareview", "upgrade", "usage", "usage-credits", "extra-usage",
+        "advisor", "auto-mode-setup", "design", "design-consent", "design-revoke", "list-agents", "team-onboarding", "workflow-launch-exec",
+        "batch", "loop", "schedule", "simplify", "stop", "new", "reset"]
+    function cmdGroup(c) { return c.local ? "local" : view.builtins.indexOf(String(c.name)) >= 0 ? "command" : "skill"; }
+    // ---- v49: commands with fixed choices (/model opus|sonnet|haiku, /fast on|off ...) pick them as chips
+    function choicesOf(c) {
+        if (c.name === "model") return ["opus", "sonnet", "haiku"];
+        var mm = /^[\[<]([\w-]+(?:\s*\|\s*[\w-]+)+)[\]>]$/.exec(String(c.argumentHint || "").trim());
+        return mm ? mm[1].split("|").map(function (x) { return x.trim(); }) : [];
+    }
+    readonly property var argMode: {
+        if (view.pickToken || input.text === view.pickDismissed) return null;
+        var before = input.text.slice(0, input.cursorPosition);
+        var m = /(^|\s)\/([\w:.-]+)\s+([\w-]*)$/.exec(before); if (!m) return null;
+        var name = m[2].toLowerCase(), c = null;
+        for (var i = 0; i < view.allCommands.length; i++) if (String(view.allCommands[i].name).toLowerCase() === name) { c = view.allCommands[i]; break; }
+        if (!c) return null;
+        var ch = view.choicesOf(c); if (!ch.length) return null;
+        var q = m[3].toLowerCase(), sel = ch.indexOf(q);
+        if (sel < 0) for (var j = 0; j < ch.length; j++) if (ch[j].indexOf(q) === 0) { sel = j; break; }
+        if (sel < 0) return null;                       // typed something else: out of the way
+        if (sel < 0) sel = 0;
+        var desc = c.name === "model" ? ({ opus: "Opus: deepest, slowest", sonnet: "Sonnet: fast and capable", haiku: "Haiku: fastest, lightest" })[ch[sel]] + " · applies from the next message"
+                                      : String(c.description || "");
+        return { cmd: c.name, choices: ch, sel: sel, q: q, start: before.length - m[3].length, desc: desc };
+    }
+    function setArg(i) {
+        var a = view.argMode; if (!a) return;
+        var tail = input.text.slice(input.cursorPosition);
+        input.text = input.text.slice(0, a.start) + a.choices[i] + tail;
+        input.cursorPosition = a.start + a.choices[i].length;
+    }
+    function cycleArg(d) { var a = view.argMode; if (!a) return; view.setArg((a.sel + (a.q === a.choices[a.sel] ? d : 0) + a.choices.length) % a.choices.length); }
+    function takeArg() { var a = view.argMode; if (a && a.q !== a.choices[a.sel]) view.setArg(a.sel); }
+    // ---- v49: the best match, in grey right after what you typed (Tab takes it)
+    readonly property string ghost: {
+        if (chatUi.pickerStyle === "simple" || !view.pickerShown || !view.pickToken) return "";
+        var c = view.picks[view.pickIndex], q = view.pickToken.q; if (!c) return "";
+        var n = String(c.name);
+        if (n.toLowerCase().indexOf(q) !== 0) return "";
+        var tail = input.text.slice(input.cursorPosition);
+        if (tail.length && tail.charAt(0) !== "\n") return "";
+        return n.slice(q.length);
+    }
+'''),
+    (r'''    function buildTimeline() {
+        var steps = view.live.steps || [], ap = view.approval || {}, an = view.answered || {};
+''',
+     r'''    function buildTimeline() {
+        var steps = view.live.steps || [], ap = view.approval || {}, an = view.answered || {};
+        if (view.live.busy && view.live.started) view.runStarted = view.live.started;   // v49
+'''),
+    (r'''        // its outcome is in: the answered card has done its job
+''',
+     r'''        view.liveRows = out.filter(function (o) { return o.k === "you" || o.k === "ask"; }).length;   // v51: remarks fold into the run
+        // its outcome is in: the answered card has done its job
+'''),
+    (r'''    function finish(answer, cards, timeline) {
+        if (view.awaiting()) { var a = view.sys.islandChatMessages.slice(); a.push({ role: "assistant", content: answer, cards: cards || [], timeline: timeline || [] }); view.sys.islandChatMessages = a; }
+''',
+     r'''    function finish(answer, cards, timeline, run) {
+        // v49: with it, its run (plan, time, counts) for the summary row, and how full the context is
+        run = run || {};
+        var secs = run.secs !== undefined && run.secs !== null ? run.secs : (view.runStarted > 0 ? Math.round(Date.now() / 1000 - view.runStarted) : null);
+        var r = { todos: run.todos || [], secs: secs };
+        if (run.n !== undefined) { r.n = run.n; r.nerr = run.nerr || 0; r.agents = run.agents || 0; }
+        if (view.awaiting()) { var a = view.sys.islandChatMessages.slice(); a.push({ role: "assistant", content: answer, cards: cards || [], timeline: timeline || [], run: r, ctx: run.ctx || 0 }); view.sys.islandChatMessages = a; }
+        view.runStarted = 0;
+'''),
+    (r'''view.finish(l.last.answer || "Couldn't get a reply.", l.last.cards, l.last.timeline); return; }''',
+     r'''view.finish(l.last.answer || "Couldn't get a reply.", l.last.cards, l.last.timeline, l.last.run); return; }'''),
+    (r'''    function goBack() { if (sys.chatFilePickerOpen) { sys.chatFilePickerOpen = false; return true; } return false; }''',
+     r'''    function goBack() {
+        if (view.modelMenu) { view.modelMenu = false; return true; }   // v49
+        if (view.viewIdx >= 0) { view.closeViewer(); return true; }
+        if (view.shelfOpen) { view.shelfOpen = false; input.forceActiveFocus(); return true; }
+        if (sys.chatFilePickerOpen) { sys.chatFilePickerOpen = false; return true; }
+        return false;
+    }'''),
+    (r'''seen.push(c.name); }
+        }
+        return out;
+    }''',
+     r'''seen.push(c.name); }
+        }
+        return out.map(function (c) { return Object.assign({ group: view.cmdGroup(c) }, c); });   // v49
+    }'''),
+    (r'''        return a.concat(b).slice(0, 12);
+''',
+     r'''        // v49: every match (the list scrolls), the island's own first, then commands, then skills
+        var rank = { local: 0, command: 1, skill: 2 };
+        return a.concat(b).map(function (c, i) { return { c: c, i: i }; })
+                .sort(function (x, y) { return (rank[x.c.group] - rank[y.c.group]) || (x.i - y.i); })
+                .map(function (x) { return x.c; }).slice(0, 200);
+'''),
+    (UX7_HEADER,
+     r'''        // v49: no header - the model, the context, new chat and the rest live in the message box
+'''),
+    (r'''                            animateIn: true
+                            onChosen: c => view.answerApproval(c)
+''',
+     r'''                            animateIn: true
+                            fold: true; cardStyle: chatUi.cardStyle; imageOpener: view.openImage   // v49
+                            onChosen: c => view.answerApproval(c)
+'''),
+    (r'''                    Item { width: 1; height: timelineModel.count > 0 ? 14 : 0 }
+                    Row {
+                        spacing: 10
+                        PanaceaClaudeCritter { px: 2; mood: view.statusMood; anchors.verticalCenter: parent.verticalCenter }
+                        Text { text: ({ thinking: "Thinking", working: "Working", waiting: "Waiting for you" })[view.statusMood]
+                               anchors.verticalCenter: parent.verticalCenter
+                               color: view.sys.colMuted; font { pixelSize: 12; family: view.sys.fontBody } }
+                    }
+''',
+     r'''                    // v49: every tool call folds into ONE live line (critter, the current action shimmering,
+                    // steps, time, › for the history) - or into Claude's plan, its phases under the line
+                    Item { width: 1; height: view.liveRows > 0 ? 12 : 0 }
+                    PanaceaClaudeActivity {
+                        width: parent.width; sys: view.sys; r: view.boxR
+                        imageOpener: view.openImage; live: true
+                        steps: view.live.steps || []
+                        todos: view.live.todos || []
+                        started: view.live.started || 0
+                        mood: view.statusMood
+                        nOverride: view.live.n !== undefined ? view.live.n : -1
+                        errOverride: view.live.nerr !== undefined ? view.live.nerr : -1
+                        agentsOverride: view.live.agents !== undefined ? view.live.agents : -1
+                    }
+'''),
+    (r'''                        readonly property bool mine: modelData.role === "user"
+''',
+     r'''                        readonly property bool mine: modelData.role === "user"
+                        // v49: a reply to a /command shows in a card under a red "/command" caption
+                        readonly property bool cmdReply: !mine && n > 0 && String((view.sys.islandChatMessages[n - 1] || {}).content || "").charAt(0) === "/"
+                        readonly property string cmdName: cmdReply ? String(view.sys.islandChatMessages[n - 1].content).split(/\s/)[0] : ""
+                        readonly property var run: modelData.run || ({})
+                        readonly property bool worked: !mine && (modelData.timeline || modelData.cards || []).length > 0   // v51
+                        readonly property int remarks: (modelData.timeline || []).filter(function (s) { return s.k === "you"; }).length
+'''),
+    (r'''                                           detail: String(modelData.d || ""); output: String(modelData.out || ""); failed: !!modelData.err; files: String(modelData.f || "") } }
+                        }
+''',
+     r'''                                           detail: String(modelData.d || ""); output: String(modelData.out || ""); failed: !!modelData.err; files: String(modelData.f || "")
+                                           fold: true; imageOpener: view.openImage; cardStyle: chatUi.cardStyle } }
+                            // v49: the run, folded to one summary row ("Worked 1m 20s · 10 steps · ● 1 warning ›")
+                            Item { width: 1; height: msgAct.visible && msgItem.remarks > 0 ? 12 : 0 }
+                            PanaceaClaudeActivity {
+                                id: msgAct
+                                visible: !empty
+                                width: msgItem.width; sys: view.sys; r: view.boxR
+                                imageOpener: view.openImage; live: false
+                                steps: msgItem.steps
+                                todos: msgItem.run.todos || []
+                                secs: msgItem.run.secs !== undefined && msgItem.run.secs !== null ? msgItem.run.secs : -1
+                                nOverride: msgItem.run.n !== undefined ? msgItem.run.n : -1
+                                errOverride: msgItem.run.nerr !== undefined ? msgItem.run.nerr : -1
+                                agentsOverride: msgItem.run.agents !== undefined ? msgItem.run.agents : -1
+                            }
+                        }
+'''),
+    (r'''                                       delegate: PanaceaClaudeFile { required property var modelData
+                                           sys: view.sys; path: String(modelData); r: view.rInner } }
+''',
+     r'''                                       delegate: PanaceaClaudeFile { required property var modelData
+                                           sys: view.sys; path: String(modelData); r: view.rInner; imageOpener: view.openImage } }
+'''),
+    (r'''                            height: msgItem.mine ? bubble.height : reply.height + 26
+''',
+     r'''                            height: msgItem.mine ? bubble.height : reply.y + reply.height + (msgItem.cmdReply ? 14 : 0) + 26
+'''),
+    (r'''                                       text: msgItem.mine ? msgBody.content : ""; color: view.sys.colFg; wrapMode: Text.Wrap
+                                       textFormat: Text.PlainText; font.pixelSize: 13; lineHeight: 1.15 }
+''',
+     r'''                                       text: msgItem.mine ? (msgBody.content.charAt(0) === "/" ? view.slashHtml(msgBody.content) : msgBody.content) : ""; color: view.sys.colFg; wrapMode: Text.Wrap
+                                       textFormat: msgItem.mine && msgBody.content.charAt(0) === "/" ? Text.StyledText : Text.PlainText; font.pixelSize: 13; lineHeight: 1.15 }
+'''),
+    (r'''                            PanaceaClaudeText {
+                                id: reply
+                                visible: !msgItem.mine
+                                width: parent.width
+                                sys: view.sys; r: view.rInner
+                                text: msgItem.mine ? "" : msgBody.content
+                            }
+''',
+     r'''                            Rectangle {   // v49: a /command's reply: a card, the command as its caption
+                                visible: msgItem.cmdReply
+                                width: parent.width; height: reply.height + 50; radius: view.boxR
+                                color: chatUi.cardStyle === "light" ? view.sys.pk.on : view.sys.pk.surface
+                                Text { x: 14; y: 12; text: msgItem.cmdName; color: chatUi.cardStyle === "light" ? "#c4141b" : view.sys.pk.accentText
+                                       font { family: view.sys.fontFam; pixelSize: 11 } }
+                            }
+                            Row {   // v51: after the work, the reply - marked, so it's clear which block is the answer
+                                visible: msgItem.worked && !msgItem.cmdReply
+                                spacing: 6; height: 14
+                                Rectangle { width: 6; height: 6; radius: 3; color: "#d97757"; anchors.verticalCenter: parent.verticalCenter }
+                                Text { text: "Reply"; color: view.sys.pk.muted; anchors.verticalCenter: parent.verticalCenter
+                                       font { family: view.sys.fontFam; pixelSize: 11 } }
+                            }
+                            PanaceaClaudeText {
+                                id: reply
+                                visible: !msgItem.mine
+                                x: msgItem.cmdReply ? 14 : 0; y: msgItem.cmdReply ? 34 : msgItem.worked ? 22 : 0
+                                width: parent.width - 2 * x
+                                fg: msgItem.cmdReply && chatUi.cardStyle === "light" ? view.sys.pk.onInk : view.sys.colFg
+                                sys: view.sys; r: view.rInner; imageOpener: view.openImage
+                                text: msgItem.mine ? "" : msgBody.content
+                            }
+'''),
+    (r'''                                y: msgItem.mine ? (bubble.height - height) / 2 : reply.height + 4
+''',
+     r'''                                y: msgItem.mine ? (bubble.height - height) / 2 : reply.y + reply.height + (msgItem.cmdReply ? 20 : 4)
+'''),
+    (r'''        Rectangle {
+            id: picker
+            Layout.fillWidth: true
+            Layout.leftMargin: -3; Layout.rightMargin: -3
+            visible: view.service === "chat" && view.pickerShown
+            // concentric: rows are 24 px pills (radius 12), inset by the panel's radius minus 12
+            readonly property real inset: Math.max(4, view.boxR - 12)
+            Layout.preferredHeight: Math.min(pickList.contentHeight, 3 * 24) + 2 * inset     // 3 rows, like the CLI; arrows scroll
+            radius: view.boxR
+            color: Qt.tint(view.sys.colBg, Qt.rgba(1, 1, 1, 0.07))      // solid: nothing shows through
+            ListView {
+                id: pickList
+                anchors.fill: parent; anchors.margins: picker.inset; clip: true
+                model: view.picks
+                currentIndex: view.pickIndex
+                highlightMoveDuration: 90; highlightMoveVelocity: -1
+                highlightResizeDuration: 0; highlightResizeVelocity: -1
+                boundsBehavior: Flickable.StopAtBounds
+                highlight: Rectangle { width: pickList.width; height: 24; radius: 12; color: Qt.rgba(1, 1, 1, 0.08) }
+                delegate: Item {
+                    required property var modelData
+                    required property int index
+                    width: pickList.width; height: 24
+                    Text { id: pickName; x: 10; anchors.verticalCenter: parent.verticalCenter
+                           text: "/" + modelData.name; color: view.sys.colFg; font { family: view.sys.fontFam; pixelSize: 11; bold: true } }
+                    Text { anchors.left: pickName.right; anchors.leftMargin: 10; anchors.right: parent.right; anchors.rightMargin: 10
+                           anchors.verticalCenter: parent.verticalCenter; elide: Text.ElideRight
+                           text: modelData.description + (modelData.argumentHint ? "  ·  " + modelData.argumentHint : "")
+                           color: view.sys.colMuted; font { pixelSize: 11; family: view.sys.fontBody } }
+                    MouseArea {
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onEntered: view.pickIndex = index
+                        onClicked: { view.pickIndex = index; view.complete(true); input.forceActiveFocus(); }
+                    }
+                }
+            }
+        }
+''',
+     r'''        // v49: the / picker (rich: a short list + what the picked one does; simple: one grouped list),
+        // and after a command with fixed choices, its choices as chips
+        PanaceaClaudePicker {
+            id: picker
+            Layout.fillWidth: true
+            Layout.leftMargin: -3; Layout.rightMargin: -3
+            visible: view.service === "chat" && (view.pickerShown || !!view.argMode)
+            Layout.preferredHeight: implicitHeight
+            sys: view.sys; r: view.boxR
+            style: chatUi.pickerStyle
+            picks: view.picks; index: view.pickIndex
+            query: view.pickToken ? view.pickToken.q : ""
+            total: view.allCommands.length
+            arg: view.pickerShown ? null : view.argMode
+            onHovered: i => view.pickIndex = i
+            onChosen: i => { view.pickIndex = i; view.complete(true); input.forceActiveFocus(); }
+            onArgChosen: i => { view.setArg(i); view.send(); input.forceActiveFocus(); }
+        }
+'''),
+    (r'''        Rectangle {
+            Layout.fillWidth: true
+            Layout.leftMargin: -3; Layout.rightMargin: -3   // 12 px from the island, like the bottom
+            Layout.preferredHeight: Math.max(50, Math.min(110, input.contentHeight + 20))
+            visible: view.service === "chat"
+            // concentric with the island: its corner radius minus the 15 px the content sits inside it.
+            // No outline; focus only lifts the fill a touch.
+            radius: view.boxR
+            color: input.activeFocus ? view.sys.pk.surfaceHover : view.sys.pk.surface
+            Behavior on color { ColorAnimation { duration: 150 } }
+            RowLayout {
+                anchors.fill: parent; anchors.margins: 6; spacing: 8
+                Rectangle {   // v39: drop the dictation
+                    visible: view.voxHere
+                    Layout.preferredWidth: 36; Layout.preferredHeight: 36; radius: view.rInner
+                    color: voxDropMa.containsMouse ? view.sys.pk.hover : "transparent"
+                    Behavior on color { ColorAnimation { duration: view.sys.pk.dFast } }
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 18; name: "x"
+                             color: voxDropMa.containsMouse ? view.sys.pk.fg : view.sys.pk.muted }
+                    MouseArea { id: voxDropMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: view.sys.voxRun("cancel", "") }
+                }
+                Rectangle {
+                    visible: !view.voxHere
+                    Layout.preferredWidth: 36; Layout.preferredHeight: 36; radius: view.rInner
+                    color: attachMouse.containsMouse ? view.sys.pk.hover : "transparent"
+                    Behavior on color { ColorAnimation { duration: 150 } }
+                    PanaceaClaudeIcon { anchors.centerIn: parent; width: 18; height: 18; kind: "attach"
+                                        tint: attachMouse.containsMouse ? view.sys.colFg : view.sys.colMuted }
+                    MouseArea { id: attachMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: view.sys.chatFilePickerOpen = true }
+                }
+                Item {
+                    Layout.fillWidth: true; Layout.fillHeight: true
+                    PkVoiceWave {   // v39
+                        sys: view.sys; anchors.fill: parent; anchors.topMargin: 9; anchors.bottomMargin: 9
+                        visible: view.voxHere
+                        listening: view.voxHere && view.sys.voxState === "listening"
+                        busy: view.voxHere && view.sys.voxState === "transcribing"
+                    }
+                    Flickable {
+                        id: inputScroll; anchors.fill: parent; clip: true
+                        visible: !view.voxHere
+                        contentWidth: width; contentHeight: Math.max(height, input.contentHeight)
+                        TextEdit {
+                            id: input; focus: true; width: inputScroll.width; y: Math.max(0, (inputScroll.height - contentHeight) / 2); height: contentHeight
+                            color: view.sys.colFg; font { family: view.sys.fontBody; pixelSize: 13 }
+                            wrapMode: TextEdit.Wrap; selectByMouse: true
+                            onCursorRectangleChanged: {
+                                if (cursorRectangle.y + cursorRectangle.height > inputScroll.contentY + inputScroll.height) inputScroll.contentY = cursorRectangle.y + cursorRectangle.height - inputScroll.height;
+                                else if (cursorRectangle.y < inputScroll.contentY) inputScroll.contentY = cursorRectangle.y;
+                            }
+                            Keys.onPressed: event => {
+                                if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_N) { if (!view.busy) { view.sys.islandChatMessages = []; view.attachments = []; view.queue = []; input.text = ""; } event.accepted = true; }
+                                else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_V) { if (!pasteImage.running) pasteImage.running = true; event.accepted = true; }
+                                else if (view.pickerShown && (event.key === Qt.Key_Down || event.key === Qt.Key_Up)) { view.pickIndex = (view.pickIndex + (event.key === Qt.Key_Down ? 1 : -1) + view.picks.length) % view.picks.length; event.accepted = true; }
+                                else if (view.pickerShown && event.key === Qt.Key_Tab) { view.complete(false); event.accepted = true; }
+                                else if (view.pickerShown && event.key === Qt.Key_Escape) { view.pickDismissed = input.text; event.accepted = true; }
+                                else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && !(event.modifiers & Qt.ShiftModifier)) { if (view.pickerShown) view.complete(true); else view.send(); event.accepted = true; }
+                            }
+                        }
+                        Text { anchors.verticalCenter: parent.verticalCenter; visible: !input.text; text: "Message Claude…"; color: view.sys.colMuted; font { family: view.sys.fontBody; pixelSize: 13 } }
+                    }
+                }
+                Rectangle {   // v39: the mic; while it listens, a white check that ends it
+                    readonly property bool rec: view.voxHere && view.sys.voxState === "listening"
+                    readonly property bool wait: view.voxHere && view.sys.voxState === "transcribing"
+                    Layout.preferredWidth: 36; Layout.preferredHeight: 36; radius: view.rInner
+                    color: rec ? (micMa.containsMouse ? Qt.darker(view.sys.pk.on, 1.08) : view.sys.pk.on)
+                               : (micMa.containsMouse ? view.sys.pk.hover : "transparent")
+                    Behavior on color { ColorAnimation { duration: view.sys.pk.dFast } }
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 18
+                             name: parent.rec || parent.wait ? "check" : "microphone"   // Bold: Fill's check is a check-square
+                             color: parent.rec ? view.sys.pk.onInk : micMa.containsMouse ? view.sys.pk.fg : view.sys.pk.muted
+                             opacity: parent.wait ? 0.45 : 1 }
+                    MouseArea { id: micMa; anchors.fill: parent; hoverEnabled: true; enabled: !parent.wait
+                                cursorShape: Qt.PointingHandCursor; onClicked: view.sys.voxRun("toggle", "chat") }
+                }
+                Rectangle {
+                    visible: !view.voxHere
+                    readonly property bool ready: (input.text.trim().length || view.attachments.length) > 0
+                    readonly property bool stop: view.busy && !ready
+                    Layout.preferredWidth: 36; Layout.preferredHeight: 36; radius: view.rInner
+                    color: ready ? view.sys.colFg : stop ? (stopMa.containsMouse ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(1, 1, 1, 0.1)) : Qt.rgba(1, 1, 1, 0.06)
+                    Behavior on color { ColorAnimation { duration: 150 } }
+                    PanaceaClaudeIcon { anchors.centerIn: parent; width: 18; height: 18; kind: "send"; visible: !parent.stop
+                                        tint: parent.ready ? view.sys.colBg : view.sys.colMuted }
+                    Rectangle { anchors.centerIn: parent; visible: parent.stop; width: 10; height: 10; radius: 2.5; color: view.sys.colFg }
+                    MouseArea { id: stopMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; enabled: parent.ready || parent.stop
+                                onClicked: parent.stop ? view.interrupt() : view.send() }
+                }
+            }
+        }
+''',
+     r'''        // v49: the chat's pictures on a shelf (the images chip in the box, or a click on any picture)
+        Item {
+            Layout.fillWidth: true
+            Layout.leftMargin: -3; Layout.rightMargin: -3
+            readonly property bool on: view.service === "chat" && view.shelfOpen && view.images.length > 0
+            Layout.preferredHeight: on ? 60 : 0
+            visible: Layout.preferredHeight > 0.5
+            clip: true
+            Behavior on Layout.preferredHeight { NumberAnimation { duration: view.sys.pk.dBase; easing.type: Easing.OutCubic } }
+            PanaceaClaudeShelf {
+                width: parent.width; height: 60
+                y: parent.on ? 0 : 20
+                Behavior on y { NumberAnimation { duration: view.sys.pk.dBase; easing.type: Easing.OutCubic } }
+                sys: view.sys; r: view.boxR
+                images: view.images; current: view.viewIdx
+                onPicked: i => { view.viewIdx = i; viewer.forceActiveFocus(); }
+                onClosed: { view.shelfOpen = false; view.closeViewer(); }
+            }
+        }
+        // v49: composer-first - no header. The text on top; under it the box's own toolbar: files,
+        // the model, the pictures, how full the context is, a new chat, the mic and send / Stop.
+        Rectangle {
+            id: composer
+            Layout.fillWidth: true
+            Layout.leftMargin: -3; Layout.rightMargin: -3   // 12 px from the island, like the bottom
+            readonly property real inputH: Math.max(20, Math.min(92, input.contentHeight))
+            Layout.preferredHeight: view.voxHere ? 7 + 34 + 7 : 12 + inputH + 4 + 34 + 7   // v55: dictation = one row
+            visible: view.service === "chat"
+            // concentric with the island: its corner radius minus the 15 px the content sits inside it.
+            // No outline; focus only lifts the fill a touch.
+            radius: view.boxR
+            color: input.activeFocus ? view.sys.pk.surfaceHover : view.sys.pk.surface
+            Behavior on color { ColorAnimation { duration: 150 } }
+            Item {
+                id: inputArea
+                x: 15; y: 12; width: parent.width - 30; height: composer.inputH
+                Flickable {
+                    id: inputScroll; anchors.fill: parent; clip: true
+                    visible: !view.voxHere
+                    contentWidth: width; contentHeight: Math.max(height, input.contentHeight)
+                    TextEdit {
+                        id: input; focus: true; width: inputScroll.width; height: contentHeight
+                        color: view.sys.colFg; font { family: view.sys.fontBody; pixelSize: 13 }
+                        wrapMode: TextEdit.Wrap; selectByMouse: true
+                        onCursorRectangleChanged: {
+                            if (cursorRectangle.y + cursorRectangle.height > inputScroll.contentY + inputScroll.height) inputScroll.contentY = cursorRectangle.y + cursorRectangle.height - inputScroll.height;
+                            else if (cursorRectangle.y < inputScroll.contentY) inputScroll.contentY = cursorRectangle.y;
+                        }
+                        Keys.onPressed: event => {
+                            if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_N) { if (!view.busy) { view.sys.islandChatMessages = []; view.attachments = []; view.queue = []; view.extraImages = []; input.text = ""; } event.accepted = true; }
+                            else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_V) { if (!pasteImage.running) pasteImage.running = true; event.accepted = true; }
+                            else if (view.pickerShown && (event.key === Qt.Key_Down || event.key === Qt.Key_Up)) { view.pickIndex = (view.pickIndex + (event.key === Qt.Key_Down ? 1 : -1) + view.picks.length) % view.picks.length; event.accepted = true; }
+                            else if (view.pickerShown && event.key === Qt.Key_Tab) { view.complete(false); event.accepted = true; }
+                            else if (view.argMode && (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)) { view.cycleArg(event.key === Qt.Key_Backtab ? -1 : 1); event.accepted = true; }
+                            else if ((view.pickerShown || view.argMode) && event.key === Qt.Key_Escape) { view.pickDismissed = input.text; event.accepted = true; }
+                            else if (event.key === Qt.Key_Escape && (view.viewIdx >= 0 || view.shelfOpen || view.modelMenu)) { view.goBack(); event.accepted = true; }
+                            else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && !(event.modifiers & Qt.ShiftModifier)) {
+                                if (view.pickerShown) view.complete(true);
+                                else if (!input.text.trim() && view.approval && view.approval.id) view.answerApproval("allow");   // v53: ↵ allows once
+                                else { view.takeArg(); view.send(); }
+                                event.accepted = true;
+                            }
+                        }
+                    }
+                    Text { anchors.verticalCenter: parent.verticalCenter; visible: !input.text; text: "Message Claude…  (/ for commands)"; color: view.sys.colMuted; font { family: view.sys.fontBody; pixelSize: 13 } }
+                    // v49: the best command match in grey, right after what you typed (Tab takes it)
+                    Text {
+                        visible: view.ghost.length > 0
+                        x: input.cursorRectangle.x + 1; y: input.y + input.cursorRectangle.y
+                        height: input.cursorRectangle.height; verticalAlignment: Text.AlignVCenter
+                        text: view.ghost; color: view.sys.pk.faint
+                        font: input.font
+                    }
+                }
+            }
+            RowLayout {
+                id: toolbar
+                x: 7; width: parent.width - 14; y: parent.height - 7 - 34; height: 34
+                spacing: 2
+                Rectangle {   // v39: drop the dictation
+                    visible: view.voxHere
+                    Layout.preferredWidth: 34; Layout.preferredHeight: 34; radius: 17
+                    color: voxDropMa.containsMouse ? view.sys.pk.hover : "transparent"
+                    Behavior on color { ColorAnimation { duration: view.sys.pk.dFast } }
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 18; name: "x"
+                             color: voxDropMa.containsMouse ? view.sys.pk.fg : view.sys.pk.muted }
+                    MouseArea { id: voxDropMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: view.sys.voxRun("cancel", "") }
+                }
+                Rectangle {   // files
+                    visible: !view.voxHere
+                    Layout.preferredWidth: 34; Layout.preferredHeight: 34; radius: 17
+                    color: attachMouse.containsMouse ? view.sys.pk.hover : "transparent"
+                    Behavior on color { ColorAnimation { duration: 150 } }
+                    PanaceaClaudeIcon { anchors.centerIn: parent; width: 18; height: 18; kind: "attach"
+                                        tint: attachMouse.containsMouse ? view.sys.colFg : view.sys.colMuted }
+                    MouseArea { id: attachMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: view.sys.chatFilePickerOpen = true }
+                }
+                Rectangle {   // the model: a pill, a click opens the menu above it
+                    id: modelPill
+                    visible: !view.voxHere   // v55
+                    Layout.preferredWidth: modelRow.implicitWidth + 22; Layout.preferredHeight: 28; radius: 14
+                    color: view.modelMenu ? view.sys.pk.selected : modelMa.containsMouse ? view.sys.pk.surface : view.sys.pk.surfaceLow
+                    Behavior on color { ColorAnimation { duration: view.sys.pk.dFast } }
+                    Row {
+                        id: modelRow; anchors.centerIn: parent; spacing: 5
+                        Text { anchors.verticalCenter: parent.verticalCenter; text: view.modelName
+                               color: modelMa.containsMouse || view.modelMenu ? view.sys.colFg : view.sys.pk.soft
+                               font { family: view.sys.fontBody; pixelSize: 12; bold: true } }
+                        PkIcon { anchors.verticalCenter: parent.verticalCenter; sys: view.sys; name: view.modelMenu ? "caret-up" : "caret-down"; size: 11
+                                 color: view.sys.pk.muted }
+                    }
+                    MouseArea { id: modelMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: view.modelMenu = !view.modelMenu }
+                }
+                Item {   // v55: the spacer; while dictating, the voice wave between x and the check
+                    Layout.fillWidth: true; Layout.fillHeight: true
+                    PkVoiceWave {
+                        sys: view.sys; anchors.fill: parent; anchors.leftMargin: 6; anchors.rightMargin: 6
+                        anchors.topMargin: 7; anchors.bottomMargin: 7
+                        visible: view.voxHere
+                        listening: view.voxHere && view.sys.voxState === "listening"
+                        busy: view.voxHere && view.sys.voxState === "transcribing"
+                    }
+                }
+                Rectangle {   // v49: the chat's pictures - opens the shelf
+                    visible: view.images.length > 0 && !view.voxHere
+                    Layout.preferredWidth: imgRow.implicitWidth + 18; Layout.preferredHeight: 28; radius: 14
+                    color: view.shelfOpen ? view.sys.pk.selected : imgMa.containsMouse ? view.sys.pk.hover : "transparent"
+                    Behavior on color { ColorAnimation { duration: view.sys.pk.dFast } }
+                    Row {
+                        id: imgRow; anchors.centerIn: parent; spacing: 5
+                        PkIcon { anchors.verticalCenter: parent.verticalCenter; sys: view.sys; name: "images"; size: 15
+                                 color: view.shelfOpen || imgMa.containsMouse ? view.sys.colFg : view.sys.pk.muted }
+                        Text { anchors.verticalCenter: parent.verticalCenter; text: view.images.length
+                               color: view.shelfOpen || imgMa.containsMouse ? view.sys.colFg : view.sys.pk.muted
+                               font { family: view.sys.fontBody; pixelSize: 11 } }
+                    }
+                    MouseArea { id: imgMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: { view.shelfOpen = !view.shelfOpen; if (!view.shelfOpen) view.closeViewer(); } }
+                }
+                Item {   // v49: how full the conversation is (from the last reply)
+                    visible: view.ctxTokens > 0 && !view.voxHere
+                    Layout.preferredWidth: ctxRow.implicitWidth + 12; Layout.preferredHeight: 28
+                    Row {
+                        id: ctxRow; anchors.centerIn: parent; spacing: 5
+                        Canvas {
+                            id: ctxRing
+                            width: 14; height: 14; anchors.verticalCenter: parent.verticalCenter
+                            property real used: view.ctxUsed
+                            onUsedChanged: requestPaint()
+                            onPaint: {
+                                var c = getContext("2d"); c.reset();
+                                var w = 2.2, r = (width - w) / 2;
+                                c.lineWidth = w; c.lineCap = "round";
+                                c.beginPath(); c.arc(width / 2, height / 2, r, 0, 2 * Math.PI); c.strokeStyle = view.sys.pk.track; c.stroke();
+                                if (used > 0) { c.beginPath(); c.arc(width / 2, height / 2, r, -Math.PI / 2, -Math.PI / 2 + 2 * Math.PI * used);
+                                                c.strokeStyle = used > 0.85 ? view.sys.pk.accent : view.sys.pk.on; c.stroke(); }
+                            }
+                        }
+                        Text { anchors.verticalCenter: parent.verticalCenter; text: Math.round(view.ctxUsed * 100) + "%"
+                               color: view.ctxUsed > 0.85 ? view.sys.pk.accentText : view.sys.pk.muted
+                               font { family: view.sys.fontBody; pixelSize: 11 } }
+                    }
+                }
+                Rectangle {   // v49: a new chat (was the header's broom)
+                    visible: !view.voxHere
+                    Layout.preferredWidth: 34; Layout.preferredHeight: 34; radius: 17
+                    color: newMouse.containsMouse && !view.busy ? view.sys.pk.hover : "transparent"
+                    opacity: view.busy ? 0.35 : 1
+                    Behavior on color { ColorAnimation { duration: 150 } }
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; name: "note-pencil"; size: 18
+                             color: newMouse.containsMouse ? view.sys.colFg : view.sys.colMuted }
+                    MouseArea {
+                        id: newMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        enabled: !view.busy
+                        onClicked: { view.sys.islandChatMessages = []; view.attachments = []; view.queue = []; view.extraImages = []; view.viewIdx = -1; view.shelfOpen = false; }
+                    }
+                }
+                Rectangle {   // v39: the mic; while it listens, a white check that ends it
+                    readonly property bool rec: view.voxHere && view.sys.voxState === "listening"
+                    readonly property bool wait: view.voxHere && view.sys.voxState === "transcribing"
+                    Layout.preferredWidth: 34; Layout.preferredHeight: 34; radius: 17
+                    color: rec ? (micMa.containsMouse ? Qt.darker(view.sys.pk.on, 1.08) : view.sys.pk.on)
+                               : (micMa.containsMouse ? view.sys.pk.hover : "transparent")
+                    Behavior on color { ColorAnimation { duration: view.sys.pk.dFast } }
+                    PkIcon { sys: view.sys; anchors.centerIn: parent; size: 18
+                             name: parent.rec || parent.wait ? "check" : "microphone"   // Bold: Fill's check is a check-square
+                             color: parent.rec ? view.sys.pk.onInk : micMa.containsMouse ? view.sys.pk.fg : view.sys.pk.muted
+                             opacity: parent.wait ? 0.45 : 1 }
+                    MouseArea { id: micMa; anchors.fill: parent; hoverEnabled: true; enabled: !parent.wait
+                                cursorShape: Qt.PointingHandCursor; onClicked: view.sys.voxRun("toggle", "chat") }
+                }
+                Rectangle {   // send; while Claude works with nothing typed, a white Stop
+                    visible: !view.voxHere
+                    readonly property bool ready: (input.text.trim().length || view.attachments.length) > 0
+                    readonly property bool stop: view.busy && !ready
+                    Layout.preferredWidth: 34; Layout.preferredHeight: 34; radius: 17
+                    color: ready || stop ? (stopMa.pressed ? Qt.darker(view.sys.pk.on, 1.12) : view.sys.colFg) : view.sys.pk.control
+                    Behavior on color { ColorAnimation { duration: 150 } }
+                    PanaceaClaudeIcon { anchors.centerIn: parent; width: 18; height: 18; kind: "send"; visible: !parent.stop
+                                        tint: parent.ready ? view.sys.colBg : view.sys.colMuted }
+                    Rectangle { anchors.centerIn: parent; visible: parent.stop; width: 11; height: 11; radius: 2.5; color: view.sys.colBg }
+                    MouseArea { id: stopMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; enabled: parent.ready || parent.stop
+                                onClicked: parent.stop ? view.interrupt() : view.send() }
+                }
+            }
+        }
+'''),
+    (r'''    }
+    Column {
+        anchors.centerIn: parent
+''',
+     r'''    }
+    // v51: the message list fades out at its edges, only where there is more to scroll to
+    Rectangle {
+        x: scroll.x - 2; y: scroll.y; width: scroll.width + 4; height: 26; z: 5
+        visible: view.service === "chat"
+        opacity: scroll.contentItem && scroll.contentItem.contentY > 2 ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: view.sys.pk.dBase } }
+        gradient: Gradient { GradientStop { position: 0; color: view.sys.colBg } GradientStop { position: 1; color: Qt.rgba(view.sys.colBg.r, view.sys.colBg.g, view.sys.colBg.b, 0) } }
+    }
+    Rectangle {
+        x: scroll.x - 2; y: scroll.y + scroll.height - height; width: scroll.width + 4; height: 26; z: 5
+        visible: view.service === "chat"
+        opacity: scroll.contentItem && scroll.contentItem.contentY < scroll.contentHeight - scroll.height - 2 ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: view.sys.pk.dBase } }
+        gradient: Gradient { GradientStop { position: 0; color: Qt.rgba(view.sys.colBg.r, view.sys.colBg.g, view.sys.colBg.b, 0) } GradientStop { position: 1; color: view.sys.colBg } }
+    }
+    // v49: a picture over the thread only (the box and the shelf stay); × or Esc: back where you were
+    PanaceaClaudeViewer {
+        id: viewer
+        x: scroll.x - 2; y: scroll.y; width: scroll.width + 4; height: scroll.height
+        z: 20
+        sys: view.sys
+        images: view.images
+        index: Math.max(0, view.viewIdx)
+        opacity: view.viewIdx >= 0 ? 1 : 0
+        visible: opacity > 0.01
+        enabled: view.viewIdx >= 0
+        Behavior on opacity { NumberAnimation { duration: view.sys.pk.dBase; easing.type: Easing.OutCubic } }
+        onClosed: view.closeViewer()
+        onMoved: i => view.viewIdx = i
+    }
+    // v49: the model menu, over the toolbar's pill
+    MouseArea {
+        anchors.fill: parent; z: 29
+        visible: view.modelMenu
+        onClicked: view.modelMenu = false
+    }
+    Rectangle {
+        id: modelMenuBox
+        z: 30
+        visible: view.modelMenu
+        readonly property point at: view.modelMenu ? modelPill.mapToItem(view, 0, 0) : Qt.point(0, 0)
+        x: at.x; y: at.y - height - 8
+        width: 220; height: menuCol.implicitHeight + 12
+        radius: view.rInner
+        color: view.sys.pk.raised
+        Column {
+            id: menuCol
+            x: 6; y: 6; width: parent.width - 12
+            Repeater {
+                model: view.models
+                delegate: Rectangle {
+                    required property var modelData
+                    readonly property bool on: (view.sys.cfg.aiModel || "opus") === modelData.id
+                    width: menuCol.width; height: 40; radius: Math.max(6, view.rInner - 6)
+                    color: mMa.containsMouse ? view.sys.pk.hover : "transparent"
+                    Column {
+                        x: 10; anchors.verticalCenter: parent.verticalCenter; spacing: 1
+                        Text { text: modelData.name; color: view.sys.colFg; font { family: view.sys.fontBody; pixelSize: 12; bold: true } }
+                        Text { text: modelData.note; color: view.sys.pk.muted; font { family: view.sys.fontBody; pixelSize: 11 } }
+                    }
+                    PkIcon { visible: parent.on; anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
+                             sys: view.sys; name: "check"; size: 14; color: view.sys.colFg }
+                    MouseArea { id: mMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: { view.sys.cfg.aiModel = parent.modelData.id; view.sys.saveCfg(); view.modelMenu = false; input.forceActiveFocus(); } }
+                }
+            }
+        }
+    }
+    Column {
+        anchors.centerIn: parent
+'''),
+    (r'''import Quickshell.Io
+''',
+     r'''import Quickshell.Io
+import "PanaceaClaudeSteps.js" as Steps   // v52
+'''),
+    (r'''                        readonly property bool worked: !mine && (modelData.timeline || modelData.cards || []).length > 0   // v51
+                        readonly property int remarks: (modelData.timeline || []).filter(function (s) { return s.k === "you"; }).length
+''',
+     r'''                        readonly property bool worked: false
+                        // v54: the turn as it happened - every remark a message, the tools between them one work line
+                        readonly property var blocks: mine ? [] : Steps.blocks(modelData.steps || modelData.timeline
+                            || (modelData.cards || []).map(function (c) { return Object.assign({ k: "card" }, c); }), modelData.content)
+                        readonly property int remarks: 0
+'''),
+    (r'''                        readonly property var steps: msgItem.modelData.timeline || (msgItem.modelData.cards''',
+     r'''                        readonly property var steps: [] || (msgItem.modelData.cards'''),
+    (r'''                        // the reply's timeline - remarks, the tools it ran''',
+     r'''                        Repeater { model: msgItem.blocks   // v54
+                                   delegate: PanaceaClaudeBlock { required property var modelData
+                                       width: msgItem.width; sys: view.sys; b: modelData; boxR: view.boxR; rInner: view.rInner
+                                       imageOpener: view.openImage } }
+                        // the reply's timeline - remarks, the tools it ran'''),
+    (r'''    function buildTimeline() {
+        var steps = view.live.steps || [], ap''',
+     r'''    function buildTimeline() {
+        var steps = view.liveSeg.cur, ap'''),
+    (r'''    property var live: ({ busy: false, steps: [] })
+''',
+     r'''    property var live: ({ busy: false, steps: [] })
+    // ---- v54: the run as a thread, like Claude Code's own: each remark of Claude's a message, your
+    // messages bubbles, the tool steps between two remarks one work line where they happened. Only
+    // the work going on now is the live line, always last. Every step seen is kept in a small file
+    // (the bridge only keeps its newest), and goes with the reply when it lands.
+    property var midSteps: []
+    property var midSeen: ({})          // when each piece began (epoch s), for the live line's time
+    property real midAt: 0
+    readonly property var allSteps: view.live.busy ? Steps.mergeSteps(view.midSteps, view.live.steps || []) : []
+    readonly property var liveBlocks: Steps.blocks(view.allSteps)
+    readonly property bool liveTailWork: liveBlocks.length > 0 && liveBlocks[liveBlocks.length - 1].k === "work"
+    readonly property var liveSeg: ({ cur: view.liveTailWork ? view.liveBlocks[view.liveBlocks.length - 1].steps : [] })
+    readonly property real segStart: {
+        var st = view.live.started || 0, bl = view.liveBlocks;
+        if (!bl.length) return st;
+        var last = bl[bl.length - 1], first = last.k === "work" ? last.steps[0] : null;
+        if (first && first.ts !== undefined) return st + first.ts;
+        if (view.midSeen[last.key] !== undefined) return view.midSeen[last.key];
+        return st;
+    }
+    ListModel { id: liveBlockModel }
+    onLiveBlocksChanged: { Qt.callLater(view.keepMid); view.syncBlocks(); }
+    // the pieces above the live line, row by row: a row only changes when its piece does
+    function syncBlocks() {
+        var bl = view.liveTailWork ? view.liveBlocks.slice(0, -1) : view.liveBlocks;
+        for (var i = 0; i < bl.length; i++) {
+            var j = JSON.stringify(bl[i]);
+            if (i < liveBlockModel.count) { if (liveBlockModel.get(i).j !== j) liveBlockModel.setProperty(i, "j", j); }
+            else liveBlockModel.append({ j: j });
+        }
+        while (liveBlockModel.count > bl.length) liveBlockModel.remove(liveBlockModel.count - 1);
+    }
+    FileView { id: midFile; path: Quickshell.env("HOME") + "/.local/state/panacea-claude/midrun2.json"
+               blockLoading: true; printErrors: false }
+    function stepsSig(a) { var d = 0; for (var i = 0; i < a.length; i++) if (a[i].done !== false) d++; return a.length + ":" + d + ":" + (a.length ? Steps.stepKey(a[a.length - 1]) : ""); }
+    function keepMid() {
+        var at = view.live.at;
+        if (!view.live.busy || !at) return;
+        if (view.midAt !== at) {
+            view.midAt = at; var steps = [], seen = ({});
+            midFile.reload();
+            try { var o = JSON.parse(midFile.text() || "{}"); if (o && o.at === at) { steps = o.steps || []; seen = o.seen || ({}); } } catch (e) {}
+            view.midSeen = seen; view.midSteps = steps;
+            return;                       // the bindings run again with what was kept
+        }
+        var merged = view.allSteps, ch = view.stepsSig(merged) !== view.stepsSig(view.midSteps);
+        var bl = view.liveBlocks;
+        if (bl.length && view.midSeen[bl[bl.length - 1].key] === undefined) {
+            var s2 = Object.assign({}, view.midSeen); s2[bl[bl.length - 1].key] = Date.now() / 1000; view.midSeen = s2; ch = true;
+        }
+        if (!ch) return;
+        view.midSteps = merged;
+        midFile.setText(JSON.stringify({ at: at, steps: merged.slice(-1500), seen: view.midSeen }));
+    }
+    function clearMid() {
+        if (!view.midSteps.length && !view.midAt) return;
+        view.midSteps = []; view.midSeen = ({}); view.midAt = 0;
+        midFile.setText("{}");
+    }
+'''),
+    (r'''                    Repeater {
+                        model: timelineModel
+''',
+     r'''                    Repeater { model: liveBlockModel   // v54: the thread so far in this turn
+                               delegate: PanaceaClaudeBlock { required property string j
+                                   width: parent.width; sys: view.sys; b: JSON.parse(j); boxR: view.boxR; rInner: view.rInner
+                                   imageOpener: view.openImage; bottomPadding: 14 } }
+                    Repeater {
+                        model: timelineModel
+'''),
+    (r'''                        steps: view.live.steps || []
+                        todos: view.live.todos || []
+                        started: view.live.started || 0
+                        mood: view.statusMood
+                        nOverride: view.live.n !== undefined ? view.live.n : -1
+                        errOverride: view.live.nerr !== undefined ? view.live.nerr : -1
+                        agentsOverride: view.live.agents !== undefined ? view.live.agents : -1
+''',
+     r'''                        steps: view.liveSeg.cur   // v54: the work going on now
+                        todos: view.live.todos || []
+                        started: view.segStart
+                        mood: view.statusMood
+'''),
+    (r'''timeline: timeline || [], run: r, ctx: run.ctx || 0 }); view.sys.islandChatMessages = a; }
+''',
+     r'''timeline: timeline || [], run: r, ctx: run.ctx || 0,
+                 steps: Steps.mergeSteps(view.midSteps, timeline || []) }); view.sys.islandChatMessages = a; }   // v54
+        view.clearMid();
+'''),
+    (r'''            property real lastH: 0
+''',
+     r'''            property real lastH: 0
+            property real lastAvail: 0
+            onAvailableHeightChanged: {
+                if (contentItem && lastAvail > 0 && contentItem.contentY >= contentHeight - lastAvail - 40)
+                    contentItem.contentY = Math.max(0, contentHeight - availableHeight);
+                lastAvail = availableHeight;
+            }
+'''),
+    (r'''                        wrapMode: TextEdit.Wrap; selectByMouse: true
+''',
+     r'''                        wrapMode: TextEdit.Wrap; selectByMouse: true
+                        selectionColor: view.sys.pk.on; selectedTextColor: view.sys.pk.onInk   // v54
+'''),
+]
+# ==== v49 (end) ====
+
+
 def main() -> int:
+    if not apply_v61_helpers():
+        return 2
     patch_chat_py()
     patch_chat_files()
     try:
@@ -1725,7 +5152,15 @@ def main() -> int:
     except OSError as e:
         print(f"chat-patch: cannot read {QML}: {e}", file=sys.stderr)
         return 1
-    for name, text in EXTRA.items():                 # the helper types, kept current
+    ui = os.path.expanduser("~/.config/panacea-claude/chat-ui.json")   # v49: the chat's look (Settings > Claude > Chat)
+    if not os.path.exists(ui):
+        try:
+            os.makedirs(os.path.dirname(ui), exist_ok=True)
+            with open(ui, "w", encoding="utf-8") as f:
+                f.write('{"cardStyle": "dark", "pickerStyle": "rich"}\n')
+        except OSError:
+            pass
+    for name, text in {**EXTRA, **V49_EXTRA}.items():   # the helper types, kept current
         path = os.path.join(os.path.dirname(QML), name)
         try:
             same = read(path) == text
@@ -1789,6 +5224,50 @@ def main() -> int:
             print(f"chat-patch: v46-pass anchor not found: {old[:50]!r} - untouched", file=sys.stderr)
             return 2
         out = out.replace(old, new, 1)
+    for old, new in UX7:
+        if out.count(old) != 1:
+            print(f"chat-patch: v49-pass anchor not found: {old[:50]!r} - untouched", file=sys.stderr)
+            return 2
+        out = out.replace(old, new, 1)
+    for old, new, n in UX8:
+        if out.count(old) != n:
+            print(f"chat-patch: v60-pass anchor not found: {old[:50]!r} - untouched", file=sys.stderr)
+            return 2
+        out = out.replace(old, new)
+    for old, new, n in UX9:
+        if out.count(old) != n:
+            print(f"chat-patch: v61-pass anchor not found: {old[:50]!r} - untouched", file=sys.stderr)
+            return 2
+        out = out.replace(old, new)
+    for old, new, n in UX10:
+        if out.count(old) != n:
+            print(f"chat-patch: v62-pass anchor not found: {old[:50]!r} - untouched", file=sys.stderr)
+            return 2
+        out = out.replace(old, new)
+    out = apply_v63(out)   # v63: the composer (Grok-like)
+    if out is None:
+        return 2
+    out = apply_v64(out)   # v64: concentric composer, hover washes, a finished reply says so
+    if out is None:
+        return 2
+    out = apply_v65(out)   # v65: the side rule (reply text, marker, copy, header on 24 / w - 24)
+    if out is None:
+        return 2
+    out = apply_v66(out)   # v66: no grey press
+    if out is None:
+        return 2
+    out = apply_v67(out)   # v67: a reply that asks says so (the island's asks pill)
+    if out is None:
+        return 2
+    out = apply_v68(out)   # v68: notify only when a reply has really finished
+    if out is None:
+        return 2
+    out = apply_v69(out)   # v69: the model menu on the kit (PkMenuPanel)
+    if out is None:
+        return 2
+    out = apply_v70(out)   # v70: the thread's scroll fade is the kit's PkScrollFade (a real mask)
+    if out is None:
+        return 2
 
     if TAG_PREFIX not in src:
         write_atomic(PRISTINE, src)
