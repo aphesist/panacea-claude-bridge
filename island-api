@@ -1,0 +1,26 @@
+#!/bin/sh
+# island-api on|off|status - bill the island chat to an Anthropic API key instead of the plan login.
+f="$HOME/.config/claude-island-api.env"
+case "${1:-on}" in
+    on)
+        printf 'Paste the API key (hidden), then Enter: '
+        stty -echo 2>/dev/null; IFS= read -r k; stty echo 2>/dev/null; echo
+        k=$(printf '%s' "$k" | sed 's/\x1b\[20[01]~//g' | tr -d '[:space:][:cntrl:]"'"'")
+        k=${k#ANTHROPIC_API_KEY=}
+        n=${#k}
+        case "$k" in
+            sk-ant-oat*) echo "That is a plan login token, not an API key. Create one under API keys at platform.claude.com. Nothing changed."; exit 1 ;;
+            sk-ant-*) ;;
+            *) echo "Got $n characters starting with '$(printf '%.6s' "$k")'. API keys start with sk-ant-. Nothing changed."; exit 1 ;;
+        esac
+        # ask Anthropic (a free call) whether the key works; the header goes via stdin, not the command line
+        code=$(printf 'x-api-key: %s\n' "$k" | curl -s -o /dev/null -m 20 -w '%{http_code}' -H @- -H 'anthropic-version: 2023-06-01' https://api.anthropic.com/v1/models)
+        [ "$code" = 200 ] || { echo "Anthropic rejected it (HTTP $code, $n characters). Nothing changed."; exit 1; }
+        (umask 077; printf 'ANTHROPIC_API_KEY=%s\n' "$k" > "$f")
+        systemctl --user restart panacea-claude && echo "Island now uses the API key." ;;
+    off)
+        rm -f "$f"; systemctl --user restart panacea-claude && echo "Island is back on the plan login." ;;
+    status)
+        [ -s "$f" ] && echo "API key" || echo "plan login" ;;
+    *) echo "usage: island-api on|off|status"; exit 2 ;;
+esac

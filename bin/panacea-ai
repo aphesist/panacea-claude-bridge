@@ -1,0 +1,500 @@
+#!/usr/bin/env -S python3 -I
+"""panacea-ai: the small backend of Settings > AI and the island's "Connect an AI".
+
+  panacea-ai status                      what is installed / signed in / keyed, per lab (JSON)
+  panacea-ai login <lab>                 run that CLI's own sign-in; streams JSON lines (url, code, line, done)
+  panacea-ai logout <lab>                sign out through the CLI
+  panacea-ai install <lab>               run the lab's official install command (only ever called after a click)
+  panacea-ai key set <lab>               read the key from stdin, store it in the GNOME keyring
+  panacea-ai key test <lab>              check the stored key with a models-list call
+  panacea-ai key remove <lab>
+  panacea-ai models <lab> [--cached|--refresh]   the lab's model list, cached in ~/.cache/panacea-ai/
+
+Keys live only in the keyring (secret-tool: service panacea-ai, lab <lab>), never in a file, never on a
+command line and never in any output (only a masked hint). Passwords never reach Panacea: each CLI signs in itself.
+"""
+import json, os, pty, re, select, shutil, signal, subprocess, sys, time, threading
+import urllib.request, urllib.error
+
+HOME = os.path.expanduser("~")
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", HOME + "/.cache"), "panacea-ai")
+TTL = 6 * 3600
+
+# lab -> its CLI, how to sign in/out, the official install command, the key's provider
+LABS = {
+    "claude": dict(name="Claude", cli="claude", login=["claude", "auth", "login"], logout=["claude", "auth", "logout"],
+                   install="curl -fsSL https://claude.ai/install.sh | bash", keyName="Anthropic",
+                   keyUrl="https://console.anthropic.com/settings/keys", hasKey=True),
+    "openai": dict(name="ChatGPT", cli="codex", login=["codex", "login", "--device-auth"], logout=["codex", "logout"],
+                   install="npm install -g @openai/codex", keyName="OpenAI",
+                   keyUrl="https://platform.openai.com/api-keys", hasKey=True),
+    "gemini": dict(name="Gemini", cli="gemini", login=["gemini"], logout=None,
+                   install="npm install -g @google/gemini-cli", keyName="Gemini",
+                   keyUrl="https://aistudio.google.com/apikey", hasKey=True),
+    "copilot": dict(name="GitHub Copilot", cli="copilot", login=["copilot", "login"], logout=None,
+                    install="npm install -g @github/copilot", keyName="", keyUrl="", hasKey=False),
+    "grok": dict(name="Grok", cli="grok", login=["grok", "login"], logout=["grok", "logout"],
+                 install=None, keyName="xAI", keyUrl="https://console.x.ai", hasKey=True),
+    "openrouter": dict(name="OpenRouter", cli=None, login=None, logout=None, install=None, keyName="OpenRouter",
+                       keyUrl="https://openrouter.ai/keys", hasKey=True),
+}
+# Only current models are listed. Per lab: ALLOW (id must match) and DENY (id must not): legacy families,
+# dated snapshots, previews, embeddings, audio/image-only and tiny legacy variants stay out. Tune here.
+FILTER = {
+    "claude": dict(allow=r"(opus|sonnet|haiku)", deny=r"(claude-[123](\.|-)|claude-3|-\d{8}$)"),
+    "openai": dict(allow=r"^(gpt-5|o[3-9]|codex|gpt-4\.1|gpt-4o$)",
+                   deny=r"(embed|audio|image|tts|whisper|moderation|realtime|transcribe|search|instruct|preview|-\d{4}-\d{2}-\d{2}$|-\d{4}$|davinci|babbage|gpt-3|gpt-4-|gpt-4\.5|chatgpt-)"),
+    "gemini": dict(allow=r"^gemini-(2\.5|[3-9])", deny=r"(embed|image|tts|audio|live|preview|exp|-\d{3}$|thinking|vision|learnlm|-8b|latest$)"),
+    "grok":   dict(allow=r"^grok-(4|[5-9])", deny=r"(image|vision|imagine|video|-\d{4}-\d{2}-\d{2}$|-\d{4}$)"),
+    "openrouter": dict(allow=r"^(anthropic/claude-(opus|sonnet|haiku)-[4-9]|openai/(gpt-5|o[3-9])|google/gemini-(2\.5|[3-9])|x-ai/grok-[4-9]|deepseek/deepseek-(chat|r1|v3)|moonshotai/kimi-k|z-ai/glm-[4-9]|minimax/minimax-m)",
+                       deny=r"(:free|:beta|:extended|image|audio|preview|-mini-tts|-\d{4}-\d{2}-\d{2}$)"),
+}
+
+
+def modern(lab, mid):
+    f = FILTER.get(lab)
+    return not f or (re.search(f["allow"], mid) and not re.search(f["deny"], mid))
+
+
+def prefs():
+    try:
+        return json.load(open(os.path.join(HOME, ".config", "panacea-ai", "prefs.json")))
+    except (OSError, ValueError):
+        return {}
+
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\r")
+
+
+def out(o):
+    sys.stdout.write(json.dumps(o, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def clean_env():
+    e = dict(os.environ)
+    for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):   # an env key must not hide the account's state
+        e.pop(k, None)
+    return e
+
+
+def run(argv, timeout=8, stdin=None, env=None):
+    try:
+        p = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout, env=env)
+        return p.returncode, p.stdout, p.stderr
+    except (OSError, subprocess.TimeoutExpired):
+        return 127, "", ""
+
+
+# ---------------------------------------------------------------- keys (GNOME keyring)
+def key_get(lab):
+    rc, o, _ = run(["secret-tool", "lookup", "service", "panacea-ai", "lab", lab])
+    return o.strip() if rc == 0 and o.strip() else ""
+
+
+def key_hint(k):
+    return (k[:6] + "…" + k[-4:]) if len(k) > 14 else "…" + k[-4:]
+
+
+def key_set(lab):
+    k = sys.stdin.read().strip()
+    if not k:
+        return out({"ok": False, "error": "empty key"})
+    rc, _, err = run(["secret-tool", "store", "--label=Panacea AI key (%s)" % lab, "service", "panacea-ai", "lab", lab], stdin=k)
+    out({"ok": rc == 0, "hint": key_hint(k), **({} if rc == 0 else {"error": "keyring unavailable"})})
+
+
+def key_remove(lab):
+    rc, _, _ = run(["secret-tool", "clear", "service", "panacea-ai", "lab", lab])
+    out({"ok": rc == 0})
+
+
+# ---------------------------------------------------------------- HTTP
+def http_json(url, headers, timeout=12):
+    req = urllib.request.Request(url, headers={"User-Agent": "panacea-ai", **headers})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def api_call(lab, key):
+    """the lab's models endpoint with this key -> parsed JSON; raises urllib errors"""
+    if lab == "claude":
+        return http_json("https://api.anthropic.com/v1/models?limit=100", {"x-api-key": key, "anthropic-version": "2023-06-01"})
+    if lab == "openai":
+        return http_json("https://api.openai.com/v1/models", {"Authorization": "Bearer " + key})
+    if lab == "gemini":
+        return http_json("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", {"x-goog-api-key": key})
+    if lab == "grok":
+        return http_json("https://api.x.ai/v1/models", {"Authorization": "Bearer " + key})
+    if lab == "openrouter":
+        return http_json("https://openrouter.ai/api/v1/auth/key", {"Authorization": "Bearer " + key})
+    raise ValueError(lab)
+
+
+def key_test(lab):
+    k = key_get(lab)
+    if not k:
+        return out({"ok": False, "kind": "none", "error": "No key saved"})
+    try:
+        api_call(lab, k)
+        out({"ok": True})
+    except urllib.error.HTTPError as e:
+        out({"ok": False, "kind": "invalid" if e.code in (401, 403) else ("credits" if e.code == 402 else "error"), "error": "HTTP %d" % e.code})
+    except (urllib.error.URLError, OSError, TimeoutError):
+        out({"ok": False, "kind": "offline", "error": "Can't reach the service"})
+    except ValueError:
+        out({"ok": False, "kind": "error", "error": "Bad reply"})
+
+
+# ---------------------------------------------------------------- status
+def claude_status():
+    rc, o, _ = run(["claude", "auth", "status"], env=clean_env())
+    try:
+        d = json.loads(o)
+    except ValueError:
+        return False, ""
+    if not d.get("loggedIn") or d.get("authMethod") not in ("claude.ai", "oauth", "subscription"):
+        return False, ""
+    t = d.get("subscriptionType") or ""
+    return True, ("Claude " + t.capitalize()) if t else "Claude account"
+
+
+def codex_status():
+    rc, o, e = run(["codex", "login", "status"])
+    s = (o + e).strip()
+    ok = rc == 0 and "not logged" not in s.lower()
+    return ok, ("ChatGPT account" if ok and "chatgpt" in s.lower() else "Signed in" if ok else "")
+
+
+def file_status(path, label, need=None):
+    p = os.path.join(HOME, path)
+    if not os.path.isfile(p):
+        return False, ""
+    if need:
+        try:
+            d = json.load(open(p))
+            if not any(d.get(k) for k in need):
+                return False, ""
+        except (OSError, ValueError):
+            return False, ""
+    return True, label
+
+
+def lab_status(lab):
+    c = LABS[lab]
+    installed = bool(c["cli"] and shutil.which(c["cli"]))
+    signed, plan = False, ""
+    if installed:
+        if lab == "claude":
+            signed, plan = claude_status()
+        elif lab == "openai":
+            signed, plan = codex_status()
+        elif lab == "gemini":
+            signed, plan = file_status(".gemini/oauth_creds.json", "Google account")
+        elif lab == "copilot":
+            signed, plan = file_status(".copilot/config.json", "Copilot plan", ["logged_in_users", "last_logged_in_user", "loggedInUsers"])
+        elif lab == "grok":
+            signed, plan = file_status(".grok/auth.json", "SuperGrok")
+    k = key_get(lab) if c["hasKey"] else ""
+    hint = key_hint(k) if k else ""
+    if lab == "claude" and not k:   # `island-api on` keeps a key in ~/.config/claude-island-api.env: only its presence is checked, never its content
+        try:
+            if os.path.getsize(os.path.join(HOME, ".config", "claude-island-api.env")) > 0:
+                k, hint = "env", "set with island-api"
+        except OSError:
+            pass
+    return {
+        "name": c["name"], "keyName": c["keyName"], "keyUrl": c["keyUrl"], "hasKey": c["hasKey"],
+        "cli": {"name": c["cli"], "installed": installed, "install": c["install"], "canSignIn": bool(c["login"])},
+        "account": {"signedIn": signed, "plan": plan},
+        "key": {"saved": bool(k), "hint": hint},
+        # one lab, an account and a key: the account first, the key as the fallback (prefs.json first=key flips it)
+        "active": (("key" if k else "account" if signed else None) if prefs().get("first") == "key"
+                   else ("account" if signed else "key" if k else None)),
+        "backup": ("account" if k and signed and prefs().get("first") == "key" else "key" if k and signed else None),
+    }
+
+
+def status():
+    res, ths = {}, []
+
+    def work(lab):
+        res[lab] = lab_status(lab)
+    for lab in LABS:
+        t = threading.Thread(target=work, args=(lab,))
+        t.start(); ths.append(t)
+    for t in ths:
+        t.join()
+    labs = {lab: res[lab] for lab in LABS}
+    out({"labs": labs, "anySignedIn": any(v["active"] for v in labs.values())})
+
+
+# ---------------------------------------------------------------- login / install: stream a CLI's lines
+URL = re.compile(r"https?://[^\s\"'<>)]+")
+CODE = re.compile(r"\b([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\b")
+
+
+def stream(argv, shell=False, timeout=900):
+    out({"event": "start"})
+    master, slave = pty.openpty()
+    try:
+        p = subprocess.Popen(["sh", "-c", argv] if shell else argv, stdin=slave, stdout=slave, stderr=slave,
+                             start_new_session=True, close_fds=True)
+    except OSError as e:
+        os.close(master); os.close(slave)
+        return out({"event": "done", "ok": False, "error": str(e)})
+    os.close(slave)
+
+    def stop(*_):
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        out({"event": "done", "ok": False, "cancelled": True})
+        os._exit(0)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    buf, t0, seenU, seenC = "", time.time(), set(), set()
+    while time.time() - t0 < timeout:
+        r, _, _ = select.select([master], [], [], 0.5)
+        if r:
+            try:
+                data = os.read(master, 4096).decode("utf-8", "replace")
+            except OSError:
+                data = ""
+            if not data:
+                break
+            buf += ANSI.sub("", data)
+            while "\n" in buf:
+                line, buf = buf.split("\n", 1)
+                line = line.strip()
+                if not line:
+                    continue
+                out({"event": "line", "text": line[:300]})
+                for u in URL.findall(line):
+                    if u not in seenU:
+                        seenU.add(u); out({"event": "url", "url": u})
+                for c in CODE.findall(line):
+                    if c not in seenC:
+                        seenC.add(c); out({"event": "code", "code": c})
+        elif p.poll() is not None:
+            break
+    if p.poll() is None:
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except OSError:
+            pass
+    rc = p.wait()
+    out({"event": "done", "ok": rc == 0, "code": rc})
+
+
+# ---------------------------------------------------------------- models
+def cache_path(lab):
+    return os.path.join(CACHE, "models-%s.json" % lab)
+
+
+def cache_read(lab):
+    try:
+        return json.load(open(cache_path(lab)))
+    except (OSError, ValueError):
+        return None
+
+
+def cache_write(lab, d):
+    try:
+        os.makedirs(CACHE, exist_ok=True)
+        tmp = cache_path(lab) + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.replace(tmp, cache_path(lab))
+    except OSError:
+        pass
+
+
+def fam(s):
+    m = re.search(r"(opus|sonnet|haiku)", s.lower())
+    return m.group(1) if m else ""
+
+
+def pretty_grok(i):
+    """grok-4.7-build-fast -> Grok 4.7 Build Fast"""
+    return " ".join(w if w[:1].isdigit() else w.capitalize() for w in i.split("-"))
+
+
+# ---- one readable name for every model, used by the picker, the pill, the "Switched to" line and Settings.
+# Ids stay untouched for routing; only `name` is made here.
+CLAUDE_NOW = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5"}   # fallback until a run / the API says otherwise
+
+
+def resolved_claude():
+    """alias -> the real current model id: what the claude CLI reported on its last run (the bridge records it), else the fallback."""
+    out = dict(CLAUDE_NOW)
+    try:
+        for k, v in json.load(open(os.path.join(CACHE, "claude-resolved.json"))).items():
+            if k in out and isinstance(v, str) and fam(v) == k:
+                out[k] = v
+    except (OSError, ValueError, AttributeError):
+        pass
+    return out
+
+
+def pretty_model(lab, mid):
+    """claude-opus-5-5 -> Opus 5.5 | gpt-5-mini -> GPT-5 mini | gpt-5.1-codex-max -> GPT-5.1 Codex Max | gemini-2.5-pro -> Gemini 2.5 Pro
+    | grok-4.7 -> Grok 4.7. Understands a bare Claude alias (opus -> the current Opus) and vendor prefixes (anthropic/...)."""
+    i = str(mid or "").split("/")[-1].split(":")[0]
+    i = re.sub(r"\[.*?\]$", "", i)                                        # claude-opus-5-5[1m]
+    if i in CLAUDE_NOW:
+        i = resolved_claude()[i]
+    i = re.sub(r"-(\d{8}|\d{4}-\d{2}-\d{2})$", "", i)                       # dated snapshot suffix
+    m = re.match(r"^claude-(opus|sonnet|haiku)-(\d+)(?:[-.](\d{1,2}))?(?:-|$)", i)
+    if m:
+        return m.group(1).capitalize() + " " + m.group(2) + ("." + m.group(3) if m.group(3) else "")
+    m = re.match(r"^claude-(\d+)(?:[-.](\d{1,2}))?-(opus|sonnet|haiku)$", i)   # old order: claude-3-5-sonnet
+    if m:
+        return m.group(3).capitalize() + " " + m.group(1) + ("." + m.group(2) if m.group(2) else "")
+    if i.startswith("grok"):
+        return pretty_grok(i)
+    if re.match(r"^o\d", i):
+        return i                                                           # o3, o4-mini: OpenAI writes them as is
+    t = [w for w in i.split("-") if w != "latest"]
+    if t[0] == "gpt" and len(t) > 1:
+        head = "GPT-" + t[1]
+        rest = t[2:]
+    elif t[0] == "gemini" and len(t) > 1:
+        head, rest = "Gemini " + t[1], t[2:]
+    elif re.match(r"^o\d", t[0]) or t[0] == "codex":
+        head, rest = (t[0] if t[0] != "codex" else "Codex"), t[1:]
+    else:
+        return str(mid)
+    low = {"mini", "nano", "turbo", "preview"}
+    return " ".join([head] + [w if w in low and head.startswith("GPT") else (w if w[:1].isdigit() else w.capitalize()) for w in rest])
+
+
+def decorate(d):
+    """Give every model its `name` from the one formatter (the API's own display names are not used: they differ per lab)."""
+    if d.get("lab") == "openrouter":
+        return d
+    for m in d.get("models") or []:
+        m["name"] = pretty_model(d.get("lab"), m.get("id"))
+        if d.get("lab") == "claude":
+            m["resolved"] = resolved_claude().get(m["id"], "")
+    return d
+
+
+def api_seed(newest):
+    """The newest id per family from the Anthropic models API; a run's own record (written by the bridge) wins over it."""
+    cur = {}
+    try:
+        cur = json.load(open(os.path.join(CACHE, "claude-resolved.json")))
+    except (OSError, ValueError):
+        pass
+    if all(k in cur for k in newest):
+        return
+    try:
+        os.makedirs(CACHE, exist_ok=True)
+        json.dump({**{k: re.sub(r"-\d{8}$", "", v) for k, v in newest.items()}, **cur}, open(os.path.join(CACHE, "claude-resolved.json"), "w"))
+    except OSError:
+        pass
+
+
+def fetch_models(lab):
+    """-> (models, source). models: [{id, name, note}]. Raises on network errors; ([], None) when no source."""
+    k = key_get(lab) if LABS[lab]["hasKey"] else ""
+    if lab == "claude":
+        # the chat runs through the claude CLI, which takes the family aliases; the API (with a key) says which model is newest in each
+        newest = {}
+        if k:
+            for m in api_call(lab, k).get("data", []):
+                f = fam(m.get("id", ""))
+                if f and f not in newest and modern("claude", m.get("id", "")):
+                    newest[f] = m["id"]
+            api_seed(newest)
+        if not (shutil.which("claude") or k):
+            return [], None
+        blurb = {"opus": "Most capable", "sonnet": "Balanced", "haiku": "Fastest"}
+        return [{"id": f, "name": pretty_model("claude", f), "note": blurb[f]} for f in ("opus", "sonnet", "haiku")], ("api" if k else "claude CLI")
+    if lab == "openai":
+        if k:
+            ids = sorted({m["id"] for m in api_call(lab, k).get("data", []) if modern(lab, m["id"])})
+            return [{"id": i, "name": pretty_model(lab, i), "note": ""} for i in ids], "api"
+        try:   # the codex CLI keeps the list it was given
+            d = json.load(open(os.path.join(HOME, ".codex", "models_cache.json")))
+            ms = [{"id": m.get("slug", ""), "name": pretty_model(lab, m.get("slug", "")), "note": m.get("description", "")[:60]}
+                  for m in d.get("models", []) if m.get("slug") and m.get("visibility", "list") == "list" and modern(lab, m["slug"])]
+            return ms, "codex CLI"
+        except (OSError, ValueError):
+            return [], None
+    if lab == "gemini" and k:
+        ms = [{"id": m["name"].split("/")[-1], "name": pretty_model(lab, m["name"].split("/")[-1]), "note": ""}
+              for m in api_call(lab, k).get("models", []) if "generateContent" in m.get("supportedGenerationMethods", []) and modern(lab, m["name"].split("/")[-1])]
+        return ms, "api"
+    if lab == "grok" and k:
+        return [{"id": m["id"], "name": pretty_grok(m["id"]), "note": ""} for m in api_call(lab, k).get("data", []) if modern(lab, m["id"])], "api"
+    if lab == "grok" and shutil.which("grok"):   # signed in with the account: the CLI lists what the plan offers
+        r = subprocess.run(["grok", "models"], capture_output=True, text=True, timeout=30)
+        ms = []
+        for ln in r.stdout.splitlines():
+            m = re.match(r"\s*[*-]\s+(\S+)(\s+\(default\))?", ln)
+            if m and modern(lab, m.group(1)):
+                ms.append({"id": m.group(1), "name": pretty_grok(m.group(1)), "note": "Default" if m.group(2) else ""})
+        return ms, ("grok CLI" if ms else None)
+    if lab == "openrouter":   # public list
+        d = http_json("https://openrouter.ai/api/v1/models", {})
+        return [{"id": m["id"], "name": m.get("name") or m["id"], "note": ""} for m in d.get("data", []) if modern(lab, m["id"])][:40], "api"
+    return [], None
+
+
+def emit(o):
+    out(decorate(o))      # every answer, cached or fresh, names models with the shared formatter
+
+
+def models(lab, mode):
+    c = cache_read(lab)
+    if mode == "--cached":
+        return emit(c or {"lab": lab, "models": [], "source": None})
+    if c and mode != "--refresh" and time.time() - c.get("fetchedAt", 0) < TTL:
+        return emit(c)
+    try:
+        ms, src = fetch_models(lab)
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError) as e:
+        if c:
+            c["stale"] = True; c["error"] = "offline" if isinstance(e, urllib.error.URLError) else "failed"
+            return emit(c)
+        return emit({"lab": lab, "models": [], "source": None, "error": "offline" if isinstance(e, urllib.error.URLError) else "failed"})
+    d = {"lab": lab, "models": ms, "source": src, "fetchedAt": int(time.time())}
+    if src:
+        cache_write(lab, d)
+    emit(d)
+
+
+# ---------------------------------------------------------------- main
+def main(a):
+    if not a:
+        return out({"error": "usage: panacea-ai status|login|logout|install|key|models"}) or 2
+    cmd = a[0]
+    if cmd == "status":
+        return status()
+    if cmd == "key" and len(a) >= 3 and a[2] in LABS and LABS[a[2]]["hasKey"]:
+        return {"set": key_set, "test": key_test, "remove": key_remove}.get(a[1], lambda l: out({"error": "bad key command"}))(a[2])
+    if len(a) >= 2 and a[1] in LABS:
+        lab, c = a[1], LABS[a[1]]
+        if cmd == "login":
+            if not c["login"] or not shutil.which(c["login"][0]):
+                return out({"event": "done", "ok": False, "error": "not installed"})
+            return stream(c["login"])
+        if cmd == "install":
+            if not c["install"]:
+                return out({"event": "done", "ok": False, "error": "no official installer"})
+            return stream(c["install"], shell=True)
+        if cmd == "logout":
+            if c["logout"] and shutil.which(c["logout"][0]):
+                rc, _, _ = run(c["logout"], timeout=20)
+                return out({"ok": rc == 0})
+            return out({"ok": False, "error": "Sign out inside %s itself" % (c["cli"] or lab)})
+        if cmd == "models":
+            return models(lab, a[2] if len(a) > 2 else "")
+    return out({"error": "bad command"}) or 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]) or 0)

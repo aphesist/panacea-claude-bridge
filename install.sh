@@ -9,12 +9,19 @@ CFG="${XDG_CONFIG_HOME:-$HOME/.config}"
 say() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 [ -d "$CFG/panacea" ] || { echo "Panacea not found in $CFG/panacea"; exit 1; }
 [ -x "$HOME/.local/bin/claude" ] || { echo "Claude Code not found at ~/.local/bin/claude (curl -fsSL https://claude.ai/install.sh | bash)"; exit 1; }
+# Optional, for the other labs in the model menu (not installed here; sign in from Settings > AI):
+#   sudo pacman -S --needed gemini-cli openai-codex
+#   npm install -g --prefix ~/.local @github/copilot @xai-official/grok
 
 say "Bridge + chat patcher"
 install -Dm644 "$HERE/bridge.py" "$HOME/.local/lib/panacea-claude/bridge.py"
 install -Dm644 "$HERE/approve-mcp.py" "$HOME/.local/lib/panacea-claude/approve-mcp.py"
+install -Dm644 "$HERE/providers.py" "$HOME/.local/lib/panacea-claude/providers.py"
+install -Dm644 "$HERE/skills.py" "$HOME/.local/lib/panacea-claude/skills.py"
+install -Dm644 "$HERE/notebook-mcp.py" "$HOME/.local/lib/panacea-claude/notebook-mcp.py"
 install -Dm644 "$HERE/sysprofile.py" "$HOME/.local/lib/panacea-claude/sysprofile.py"
 install -Dm644 "$HERE/ctl.py" "$HOME/.local/lib/panacea-claude/ctl.py"
+install -Dm755 "$HERE/bin/panacea-ai" "$HOME/.local/bin/panacea-ai"
 # your own notes for Claude (house rules, layout): kept if you already have them
 [ -e "$CFG/panacea-claude/notes.md" ] || install -Dm600 "$HERE/notes.example.md" "$CFG/panacea-claude/notes.md"
 install -Dm644 "$HERE/assets/claude-logo.svg" "$CFG/panacea-claude/claude-logo.svg"
@@ -34,7 +41,7 @@ for _ in $(seq 1 20); do [ -s "$T" ] && break; sleep 0.25; done
 say "Pointing Panacea's chat at the bridge"
 S="$CFG/panacea/settings.json"
 cp -a "$S" "$S.bak-claude-$(date +%Y%m%d-%H%M%S)"
-jq --rawfile k "$T" '.aiUrl="http://127.0.0.1:47321/v1" | .aiModel=(if (.aiModel//"")|test("^(opus|sonnet|haiku)$") then .aiModel else "opus" end) | .aiKey=($k|rtrimstr("\n"))' \
+jq --rawfile k "$T" '.aiUrl="http://127.0.0.1:47321/v1" | .aiModel=(if (.aiModel//"")|test("^((claude|openai|gemini|grok|copilot|openrouter):.+|opus|sonnet|haiku)$") then .aiModel else "opus" end) | .aiKey=($k|rtrimstr("\n"))' \
    "$S" > "$S.new" && cat "$S.new" > "$S" && rm "$S.new"
 
 say "Patching the island chat"

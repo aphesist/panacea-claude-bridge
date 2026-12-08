@@ -72,6 +72,14 @@ def describe(tool, inp):
         return "Write a file", inp.get("file_path", ""), why
     if tool == "NotebookEdit":
         return "Edit a notebook", inp.get("notebook_path", ""), why
+    if tool == "Read":
+        return "Read a file", inp.get("file_path", ""), why
+    if tool in ("Glob", "Grep"):
+        return "Search files", str(inp.get("pattern", "")) + (" in " + str(inp["path"]) if inp.get("path") else ""), why
+    if tool == "WebFetch":
+        return "Open a web page", inp.get("url", ""), why
+    if tool == "WebSearch":
+        return "Search the web", inp.get("query", ""), why
     if tool.startswith("mcp__claudezilla__firefox_"):      # the browser (Claudezilla, in your Zen)
         t = tool.removeprefix("mcp__claudezilla__firefox_")
         target = inp.get("url") or inp.get("text") or inp.get("key") or inp.get("selector") or inp.get("ref") or ""
@@ -117,6 +125,8 @@ READ_ONLY = {
     "nproc", "getent", "tree", "less", "more", "xxd", "hexdump", "strings", "lsof", "findmnt",
     "inxi", "fastfetch", "neofetch", "vainfo", "glxinfo", "vulkaninfo", "wpctl", "pactl", "upower",
     "coredumpctl", "hostnamectl", "timedatectl", "localectl", "loginctl", "resolvectl", "dmesg",
+    "sleep", "seq", "yes", "nl", "rev", "tac", "paste", "comm", "join", "expand", "fold", "od", "base64", "numfmt",
+    "ldd", "readelf", "objdump", "nm", "man", "info", "apropos", "help", "env", "printenv", "tty", "arch",
 }
 SUBCOMMANDS = {   # tools that are read-only only with these first arguments
     "systemctl": {"status", "is-active", "is-enabled", "is-failed", "list-units", "list-unit-files",
@@ -173,11 +183,29 @@ def _args_ok(prog, args):
     return sub in allowed or (not sub and all(a in allowed for a in args))
 
 
+PY_WRITES = re.compile(r"open\([^)]*,\s*['\"][^'\"]*[wax+]|\.write(_text|_bytes)?\(|unlink|rmtree|\.remove\(|os\.(remove|rename|replace|system|popen|chmod|chown|mkdir|makedirs)|"
+                       r"shutil|subprocess|Popen|exec\(|eval\(|__import__|socket|urlopen|requests|http\.client|\.touch\(|mkdir|\.rename\(|\.replace\(\s*pathlib|"
+                       r"sqlite3\.connect|importlib|ctypes|pty\.", re.I)
+WRAPPERS = {"timeout", "time", "nice", "ionice", "env", "command", "stdbuf"}
+SHELL_WORDS = {"do", "then", "else", "fi", "done", "{", "}"}
+
+
+def _py_reads(cmd):
+    """python3 - <<EOF ... EOF / python3 -c '...' that only looks at things (no writes, no processes, no network)."""
+    m = re.match(r"\s*python3?\s+(-\s*<<-?\s*['\"]?(\w+)['\"]?\n(.*)\n\2\s*$|-c\s+(.+))$", cmd, re.S)
+    if not m or SECRETS.search(cmd):
+        return False
+    body = m.group(3) or m.group(4) or ""
+    return not PY_WRITES.search(body)
+
+
 def auto_ok(tool, inp):
     """True when this call only reads: it can run without a card."""
     if tool != "Bash":
         return False
     cmd = str(inp.get("command", ""))
+    if _py_reads(cmd):
+        return True
     if not cmd.strip() or "\n" in cmd.strip() or SECRETS.search(cmd) or NO_REDIRECT.search(cmd.replace("2>/dev/null", "").replace(">/dev/null", "").replace("2>&1", "")):
         return False
     try:
@@ -196,28 +224,122 @@ def auto_ok(tool, inp):
             cur.append(t)
     parts.append(cur)
     for part in parts:
+        while part and part[0] in WRAPPERS:                  # timeout 25 cmd, env cmd...
+            part = part[1:]
+            while part and (part[0].startswith("-") or re.fullmatch(r"\d+[smhd]?", part[0])):
+                part = part[1:]
+        while part and part[0] in SHELL_WORDS:
+            part = part[1:]
+        if part and part[0] in ("for", "while", "if"):       # for f in LIST: the list is data; its body is its own part
+            if part[0] == "for":
+                continue
+            part = part[1:]
         if not part or "=" in part[0]:
-            return False
+            if part or not cmd.strip():
+                return False
+            continue
         prog = os.path.basename(part[0])
         if not _args_ok(prog, part[1:]):
             return False
     return True
 
-def ask(tool, inp, tuid=""):
-    if auto_ok(tool, inp):          # read-only: no card (safe auto mode)
+# ----------------------------------------------------------------- one approval policy for every model
+# Settings > AI > "Ask before": prefs.json "approvals" =
+#   everything  every action asks, reads included
+#   changes     (default) edits, commands that change things, deletes, network posts ask; reads/searches/fetches never
+#   risky       only the destructive list below asks
+#   never       nothing asks
+# Claude (permission mode + this server), ACP agents (session/request_permission) and Codex (approvalPolicy + its
+# approval requests) all end up in needs_card(), so the same action asks the same way whichever model does it.
+MODES = ("everything", "changes", "risky", "never")
+DESTRUCTIVE_CMDS = (
+    "rm -rf *", "rm -fr *", "rm -r *", "rm -R *", "find * -delete*", "shred *",
+    "sudo *", "pkexec *", "su *", "doas *", "run0 *",
+    "dd *", "mkfs*", "wipefs *", "fdisk *", "parted *", "sgdisk *", "cryptsetup *", "mount *", "umount *",
+    "git push --force*", "git push -f*", "git push * --force*", "git reset --hard*", "git clean -f*",
+    "git branch -D *", "git checkout -- *", "git restore *",
+    "pacman -R*", "yay -R*", "paru -R*", "flatpak uninstall*",
+    "systemctl disable*", "systemctl mask*", "systemctl --user disable*", "systemctl --user mask*",
+    "reboot*", "poweroff*", "shutdown*", "halt*", "systemctl reboot*", "systemctl poweroff*",
+    "systemctl suspend*", "systemctl hibernate*", "loginctl terminate*", "hyprctl dispatch exit*",
+    "killall *", "pkill *", "kill -9 *", "chmod -R *", "chown -R *", "crontab -r*")
+READ_TOOLS = {"Read", "Glob", "Grep", "WebSearch", "WebFetch", "ToolSearch", "TodoWrite", "Agent", "Task", "NotebookRead"}
+NOTEBOOK = str(pathlib.Path.home() / ".local/share/panacea-claude/notebook")
+
+
+def approvals_mode():
+    try:
+        p = json.loads((pathlib.Path.home() / ".config/panacea-ai/prefs.json").read_text())
+    except (OSError, ValueError):
+        p = {}
+    ab = p.get("abilities") if isinstance(p.get("abilities"), dict) else {}
+    m = p.get("approvals") or ab.get("approvals")
+    if m in MODES:
+        return m
+    ask = next((d[k] for d in (ab, p) for k in ("askFirst", "pcAsk") if k in d), True)     # the old "Ask me first" switch
+    return "changes" if ask else "never"
+
+
+def destructive(cmd):
+    """True when any part of a (compound) command matches the always-ask list."""
+    import fnmatch
+    for part in re.split(r"&&|\|\||[;|\n]", str(cmd)):
+        part = part.strip()
+        if part and any(fnmatch.fnmatch(part, pat) for pat in DESTRUCTIVE_CMDS):
+            return True
+    return False
+
+
+def risk(tool, inp):
+    """-> read | change | danger, in Claude's tool vocabulary (ACP / Codex calls are normalised to it first)."""
+    inp = inp if isinstance(inp, dict) else {}
+    if tool in READ_TOOLS:
+        return "read"
+    if tool == "Bash":
+        cmd = str(inp.get("command", ""))
+        return "danger" if destructive(cmd) else "read" if auto_ok(tool, inp) else "change"
+    if "firefox_" in tool:
+        act = tool.split("firefox_", 1)[1]
+        return "read" if act.startswith(("get_", "find", "screenshot", "scroll", "wait_for", "diagnose", "loop_status", "diff_", "activate")) else "change"
+    return "change"
+
+
+def is_notebook(tool, inp):
+    """Claude's own notebook (and the notebook/journal tools): never asks."""
+    if "notebook_" in tool or "journal_" in tool:
+        return True
+    return tool in ("Edit", "Write", "MultiEdit") and str((inp or {}).get("file_path", "")).startswith(NOTEBOOK)
+
+
+def needs_card(tool, inp, mode=None):
+    mode = mode or approvals_mode()
+    if mode == "never" or is_notebook(tool, inp):
+        return False
+    if mode == "everything":
+        return True
+    r = risk(tool, inp)
+    return r == "danger" if mode == "risky" else r != "read"
+
+
+def ask(tool, inp, tuid="", lab=None):
+    """lab: {"lab","labName","model"} of the model asking (the bridge passes it for non-Claude labs; Claude's own
+    run gets it from PANACEA_LAB* env, default Claude): the card and the notification say who is asking."""
+    lab = lab or {"lab": os.environ.get("PANACEA_LAB", "claude"), "labName": os.environ.get("PANACEA_LAB_NAME", "Claude"),
+                  "model": os.environ.get("PANACEA_MODEL", "")}
+    if not needs_card(tool, inp):   # the approval policy (Settings > AI): read-only and, per the mode, more runs without a card
         return {"behavior": "allow", "updatedInput": inp}
     title, body, why = describe(tool, inp)
     rid = uuid.uuid4().hex[:12]
     CACHE.mkdir(parents=True, exist_ok=True)
-    write_json(APPROVAL, {"id": rid, "tuid": tuid, "title": title, "body": clip(body, 1200), "why": clip(why, 300)})
+    write_json(APPROVAL, {"id": rid, "tuid": tuid, "title": title, "body": clip(body, 1200), "why": clip(why, 300), **lab})
 
     note = None
     try:   # -p prints the notification id first, then the chosen action when answered
         note = subprocess.Popen(
-            ["notify-send", "-p", "--app-name", "Panacea Claude", "--icon", ICON,
-             "--urgency", "normal", "--expire-time", "30000",
+            ["notify-send", "-p", "--app-name", "Panacea " + lab["labName"]] + (["--icon", ICON] if lab["lab"] == "claude" else []) +   # another lab: its own mark (the shell draws it), never Claude's critter
+            ["--urgency", "normal", "--expire-time", "30000",
              "--action=panacea-allow=Allow", "--action=panacea-deny=Deny",
-             title,   # the card already says "Panacea Claude"
+             (lab["labName"] + " wants to: " + title[:1].lower() + title[1:]) if lab["lab"] != "claude" else title,   # the card already says "Panacea <lab>"
              html.escape(clip((why + "\n" if why else "") + str(body), 400))],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         nid = (note.stdout.readline() or "").strip()
@@ -260,25 +382,30 @@ def send(obj):
     sys.stdout.flush()
 
 
-for line in sys.stdin:
-    try:
-        msg = json.loads(line)
-    except ValueError:
-        continue
-    mid, method = msg.get("id"), msg.get("method")
-    if mid is None:          # notifications (initialized, cancelled...)
-        continue
-    if method == "initialize":
-        send({"jsonrpc": "2.0", "id": mid, "result": {
-            "protocolVersion": msg.get("params", {}).get("protocolVersion", "2025-06-18"),
-            "capabilities": {"tools": {}}, "serverInfo": {"name": "panacea", "version": "2"}}})
-    elif method == "tools/list":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [TOOL]}})
-    elif method == "tools/call":
-        args = msg.get("params", {}).get("arguments", {}) or {}
-        res = ask(str(args.get("tool_name", "tool")), args.get("input") or {}, str(args.get("tool_use_id") or ""))
-        send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": json.dumps(res)}]}})
-    elif method == "ping":
-        send({"jsonrpc": "2.0", "id": mid, "result": {}})
-    else:
-        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}})
+def main():
+    for line in sys.stdin:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        mid, method = msg.get("id"), msg.get("method")
+        if mid is None:          # notifications (initialized, cancelled...)
+            continue
+        if method == "initialize":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "protocolVersion": msg.get("params", {}).get("protocolVersion", "2025-06-18"),
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "panacea", "version": "2"}}})
+        elif method == "tools/list":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [TOOL]}})
+        elif method == "tools/call":
+            args = msg.get("params", {}).get("arguments", {}) or {}
+            res = ask(str(args.get("tool_name", "tool")), args.get("input") or {}, str(args.get("tool_use_id") or ""))
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": json.dumps(res)}]}})
+        elif method == "ping":
+            send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}})
+
+
+if __name__ == "__main__":
+    main()

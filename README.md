@@ -85,6 +85,13 @@ itself) are denied even for reading.
 Needs Panacea, and Claude Code logged in with your subscription
 (`curl -fsSL https://claude.ai/install.sh | bash`, then `claude` → `/login`).
 
+Other labs in the chat's model menu need their own CLI (optional, install only the ones you use, then sign in from Settings > AI):
+
+```sh
+sudo pacman -S --needed gemini-cli openai-codex           # Gemini, ChatGPT (Codex)
+npm install -g --prefix ~/.local @github/copilot @xai-official/grok   # GitHub Copilot, Grok Build
+```
+
 ```sh
 git clone https://github.com/aphesist/panacea-claude-bridge && cd panacea-claude-bridge
 bash install.sh

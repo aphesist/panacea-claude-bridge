@@ -18,12 +18,19 @@ Security:
     card in the island (approve-mcp.py); no answer within 30 s = denied.
     Root work goes through pkexec, i.e. Panacea's own password prompt.
 """
-import base64, hashlib, json, mimetypes, os, pathlib, secrets, signal, subprocess, tempfile, threading, time
+import base64, hashlib, importlib.util, json, mimetypes, os, pathlib, re, secrets, signal, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOME = pathlib.Path.home()
 HERE = pathlib.Path(__file__).resolve().parent              # sysprofile.py and approve-mcp.py sit next to this file
-HOST, PORT = "127.0.0.1", 47321
+sys.path.insert(0, str(HERE))                                # python3 -I does not add the script's folder
+import providers as P                                         # other labs: Codex app-server, ACP agents, co-op sub-turns
+import skills as SK                                           # the one skill registry, for every model
+_am = importlib.util.spec_from_file_location("approve_mcp", HERE / "approve-mcp.py")
+AM = importlib.util.module_from_spec(_am)
+sys.modules["approve_mcp"] = AM
+_am.loader.exec_module(AM)                                    # approval cards for labs that don't run our MCP server
+HOST, PORT = "127.0.0.1", int(os.environ.get("PANACEA_BRIDGE_PORT") or 47321)   # the port override is for tests (with a fake HOME)
 CLAUDE = str(HOME / ".local/bin/claude")
 CONF = HOME / ".config/panacea-claude"
 STATE = HOME / ".local/state/panacea-claude/state.json"
@@ -53,8 +60,10 @@ SYSTEM = (
     "When they'd want to paste or type it (a path for a config, a command, a value), use inline code, which copies. "
     "Keep answers concise unless asked for detail. Attached files are given as paths you may Read. "
     "You can search the web, read files, run commands, open apps (`hyprctl dispatch exec <app>`, `xdg-open <file-or-url>`) "
-    "and edit files. You run in auto mode: most actions just run; destructive ones (deleting trees, root, disks, "
-    "force pushes, removing packages, power) show the owner an Allow/Deny card, and a safety check may block risky "
+    "and edit files. What asks first is the owner's choice (Settings > AI): by default anything that changes things "
+    "(edits, commands that change the system, deletions, posting to the network) shows them an Allow/Deny card, and "
+    "the destructive ones (deleting trees, root, disks, force pushes, removing packages, power) always do unless they "
+    "turned every question off; reading, searching and fetching never ask. A safety check may block risky "
     "actions they didn't ask for. Before each action, say in one short sentence what you are about to do and why, "
     "so a card can explain it. If one is denied or blocked, say so and stop; don't look for a way around it. "
     "For anything that needs root, use `pkexec <command>` (never sudo): it asks for the password in the island. "
@@ -100,7 +109,7 @@ def notebook():
             + "\n\n<notebook>\n" + t.strip() + "\n</notebook>")
 
 
-def journal_add(prompt, answer, tools):
+def journal_add(prompt, answer, tools, who="Claude"):
     """Append one exchange to this month's journal."""
     try:
         JOURNAL.mkdir(parents=True, exist_ok=True)
@@ -108,7 +117,7 @@ def journal_add(prompt, answer, tools):
         entry = f"\n## {time.strftime('%Y-%m-%d %H:%M')}\n\nOwner: {clip(prompt.strip(), 2000)}\n\n"
         if tools:
             entry += "Tools: " + "; ".join(clip(t, 120) for t in tools[:15]) + ("; ..." if len(tools) > 15 else "") + "\n\n"
-        entry += f"Claude: {clip(answer.strip(), 4000)}\n"
+        entry += f"{who}: {clip(answer.strip(), 4000)}\n"
         with open(JOURNAL / time.strftime("%Y-%m.md"), "a") as f:
             f.write(entry)
     except OSError:
@@ -171,17 +180,7 @@ DENIED = [f"Read({p})" for p in ("~/.ssh/**", "~/.gnupg/**", "~/.local/share/key
 # risky things you didn't (Claude is told why and carries on). These always ask
 # anyway, with the island's Allow/Deny card: deleting trees, root, disks, history
 # rewrites, removing packages, ending the session or powering off.
-ASK = [f"Bash({c})" for c in (
-    "rm -rf *", "rm -fr *", "rm -r *", "rm -R *", "find * -delete*", "shred *",
-    "sudo *", "pkexec *", "su *", "doas *", "run0 *",
-    "dd *", "mkfs*", "wipefs *", "fdisk *", "parted *", "sgdisk *", "cryptsetup *", "mount *", "umount *",
-    "git push --force*", "git push -f*", "git push * --force*", "git reset --hard*", "git clean -f*",
-    "git branch -D *", "git checkout -- *", "git restore *",
-    "pacman -R*", "yay -R*", "paru -R*", "flatpak uninstall*",
-    "systemctl disable*", "systemctl mask*", "systemctl --user disable*", "systemctl --user mask*",
-    "reboot*", "poweroff*", "shutdown*", "halt*", "systemctl reboot*", "systemctl poweroff*",
-    "systemctl suspend*", "systemctl hibernate*", "loginctl terminate*", "hyprctl dispatch exit*",
-    "killall *", "pkill *", "kill -9 *", "chmod -R *", "chown -R *", "crontab -r*")]
+ASK = [f"Bash({c})" for c in AM.DESTRUCTIVE_CMDS]          # one list, in approve-mcp.py, for every model
 SETTINGS = json.dumps({"permissions": {"ask": ASK}})
 MCP_PANACEA = {"panacea": {"command": "python3", "args": ["-I", str(APPROVE)]}}
 
@@ -283,6 +282,13 @@ def run_config():
         denied += FX_NEVER
         ask += FX_YOURS
         extra = BROWSER_PROMPT_SPACE if space else BROWSER_PROMPT
+    mode = AM.approvals_mode()                  # Settings > AI > Ask before (approve-mcp.py holds the one policy)
+    fx = FX_READ + FX_ACT + FX_YOURS if "claudezilla" in servers else []
+    if mode == "never":
+        ask = []
+        allowed += fx
+    elif mode == "everything":
+        ask += ["Read", "Glob", "Grep", "WebSearch", "WebFetch", "Bash"] + fx
     return json.dumps({"mcpServers": servers}), allowed, ask, denied, extra
 
 for d in (CONF, STATE.parent, WORKDIR, ATTACH):
@@ -295,6 +301,7 @@ TOKEN = TOKEN_FILE.read_text().strip()
 LOCK = threading.Lock()
 CARDS = []   # this run's answered approvals with their outcome (done / failed / denied)
 STEPS = []   # this run's timeline (text, tool and card steps, in order)
+META = {"lab": "claude", "labName": "Claude", "model": ""}   # who answers this run: every live/approval/notification event carries it
 RUN = {"proc": None, "stopped": False, "open": False, "pending": 0}   # the run in progress, so the chat can stop it
 COMMANDS = CACHE / "commands.json"      # Claude Code's slash commands, for the chat's / picker
 
@@ -320,6 +327,8 @@ def refresh_commands():
                 out = [{"name": c.get("name", ""), "description": c.get("description", ""),
                         "argumentHint": c.get("argumentHint", "")} for c in cmds if c.get("name")
                        and not c["name"].startswith("__")]
+                have = {c["name"] for c in out}
+                out += [c for c in SK.picker_entries() if c["name"] not in have]   # the registry's skills, for every model
                 tmp = COMMANDS.with_suffix(".tmp")
                 tmp.write_text(json.dumps(out, ensure_ascii=False))
                 os.replace(tmp, COMMANDS)
@@ -397,6 +406,11 @@ def interrupt():
     if not proc or proc.poll() is not None:
         return False
     RUN["stopped"] = True
+    if RUN.get("cancel"):                  # a non-Claude lab: ask its agent to stop (ACP session/cancel, Codex turn/interrupt)
+        try:
+            RUN["cancel"]()
+        except Exception:
+            pass
     proc.send_signal(signal.SIGINT)
     threading.Timer(4, lambda: proc.poll() is None and proc.kill()).start()
     try:                                   # a card that was waiting goes away with the run
@@ -460,10 +474,22 @@ def text_of(content):
     return "\n\n".join(x for x in out if x)
 
 
+WRITE_LIVE = threading.Lock()   # co-op panels write from several threads at once
+
+
 def write_live(obj):
-    tmp = LIVE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False))
-    os.replace(tmp, LIVE)
+    with WRITE_LIVE:
+        for _ in range(3):
+            try:
+                data = json.dumps(obj, ensure_ascii=False)
+                break
+            except RuntimeError:        # a panel thread changed a step mid-dump: again
+                time.sleep(0.01)
+        else:
+            return
+        tmp = LIVE.with_suffix(".tmp")
+        tmp.write_text(data)
+        os.replace(tmp, LIVE)
 
 
 def step_of(block):
@@ -480,19 +506,41 @@ def step_of(block):
         if name in ("Agent", "Task"):                # a subagent: one grouped row in the chat, its steps under it
             return {"k": "tool", "n": name, "agent": True, "t": str(inp.get("description") or inp.get("subagent_type") or "Subagent")[:200],
                     "id": block.get("id", ""), "d": str(inp.get("prompt") or "")[:1000], "done": False}
-        label = {
-            "WebSearch": lambda: "Searching the web: " + str(inp.get("query", "")),
-            "WebFetch": lambda: "Reading " + str(inp.get("url", "")),
-            "Read": lambda: "Reading " + str(inp.get("file_path", "")),
-            "Glob": lambda: "Looking for " + str(inp.get("pattern", "")),
-            "Grep": lambda: "Searching files for " + str(inp.get("pattern", "")),
-            "Bash": lambda: str(inp.get("description") or ("Running " + str(inp.get("command", "")))),
-            "Edit": lambda: "Editing " + str(inp.get("file_path", "")),
-            "Write": lambda: "Writing " + str(inp.get("file_path", "")),
-        }.get(name, lambda: FX_LABELS.get(name.removeprefix(FX), lambda i: "")(inp) or "Using " + name)()
+        label = label_of(name, inp, extra=False)
         # "d": what it ran, shown when the line is opened in the chat; "done" once its result is in
         return {"k": "tool", "n": name, "t": label[:300], "id": block.get("id", ""), "d": detail_of(name, inp), "done": False}
     return None
+
+
+def label_of(name, inp, extra=True):
+    """A tool call in words, the way the chat reads Claude's steps ("Reading <file>", "Running <cmd>"...)."""
+    s = lambda k: str(inp.get(k) or "")
+    if name == "Bash":
+        return s("description") or ("Running " + s("command"))
+    if name == "Read":
+        return "Reading " + s("file_path")
+    if name == "Glob":
+        return "Looking for " + s("pattern")
+    if name == "Grep":
+        return "Searching files for " + s("pattern")
+    if name == "Edit":
+        return "Editing " + s("file_path")
+    if name == "Write":
+        return "Writing " + s("file_path")
+    if name == "WebSearch":
+        return "Searching the web: " + s("query")
+    if name == "WebFetch":
+        return "Reading " + s("url")
+    if name.startswith(FX):
+        return FX_LABELS.get(name.removeprefix(FX), lambda i: "")(inp) or "Using " + name
+    if not extra:                                # Claude's own unknown tools: as ever
+        return "Using " + name
+    # an agent's unknown tool: its own name and the most relevant thing it was given
+    arg = next((s(k) for k in ("command", "file_path", "path", "url", "query", "pattern", "name", "text", "prompt", "description") if inp.get(k)), "")
+    if not arg:
+        arg = next((str(v) for v in inp.values() if isinstance(v, (str, int, float)) and str(v).strip()), "")
+    nice = name.removeprefix("mcp__").replace("__", " ").replace("_", " ") if not name.startswith("mcp__") else name
+    return ("Using " + nice + (" " + " ".join(arg.split())[:120] if arg else "")).strip()
 
 
 def detail_of(name, inp):
@@ -564,7 +612,7 @@ def card_of(block):
             "decision": d.get("choice", ""), "ok": not block.get("is_error", False)}
 
 
-def ask_claude(messages, model):
+def ask_claude(messages, model, seed=None, env=None):
     last = messages[-1]
     if last.get("role") != "user":
         raise ValueError("last message is not from the user")
@@ -589,7 +637,7 @@ def ask_claude(messages, model):
            "--replay-user-messages",
            "--append-system-prompt", SYSTEM + ("\n\n" + extra if extra else "") + "\n\n" + notebook() + "\n\n" + profile(),
            "--mcp-config", mcp, "--strict-mcp-config",
-           "--permission-mode", "auto", "--settings", json.dumps({"permissions": {"ask": ask}}),
+           "--permission-mode", "auto" if AM.approvals_mode() in ("risky", "never") else "default", "--settings", json.dumps({"permissions": {"ask": ask}}),
            "--permission-prompt-tool", "mcp__panacea__approve",
            "--allowedTools", *allowed, "--disallowedTools", *denied]
     if model and model not in ("claude", "default"):
@@ -599,16 +647,16 @@ def ask_claude(messages, model):
 
     # Stream the run: every thinking block, remark and tool call goes to
     # live.json so the chat can show what Claude is doing while it works.
-    live = {"busy": True, "steps": [], "started": time.time(), "at": last.get("at")}
-    STEPS[:] = []
+    live = {"busy": True, "steps": [], "started": time.time(), "at": last.get("at"), **META}
+    STEPS[:] = list(seed or [])            # a co-op skill's panel rows stay at the top of the run
     live["steps"] = STEPS
     RUN["live"] = live
     write_live(live)
     out, tail = None, []
     errf = tempfile.TemporaryFile(mode="w+")   # a file, not a pipe: a full pipe would stall the run
-    proc = subprocess.Popen(cmd, cwd=WORKDIR, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf, text=True)
+    proc = subprocess.Popen(cmd, cwd=WORKDIR, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf, text=True, env=env)
     with RUN_IO:
-        RUN.update(proc=proc, stopped=False, open=True, pending=1, said=[])
+        RUN.update(proc=proc, stopped=False, open=True, pending=1, said=[], cancel=None)
         proc.stdin.write(_user_line(prompt))
         proc.stdin.flush()
     answers = []
@@ -628,6 +676,7 @@ def ask_claude(messages, model):
                 last_type = ev.get("type")
             if ev.get("type") == "system" and ev.get("subtype") == "init":
                 sid = ev.get("session_id") or sid
+                record_model(model, ev.get("model"))
             elif ev.get("type") == "system" and ev.get("subtype") == "task_started" and ev.get("task_id"):
                 tasks.add(ev["task_id"])   # a background agent/command: keep the run open for it
             elif ev.get("type") == "system" and ev.get("subtype") == "task_notification":
@@ -748,6 +797,328 @@ def ask_claude(messages, model):
     return reply
 
 
+# ----------------------------------------------------------------- other labs (Codex, ACP agents) + co-op skills
+# docs/PROVIDERS.md. Claude keeps its own path (ask_claude above); everything else goes through providers.py and
+# is shown in the chat with the SAME live.json / approval.json formats.
+LABSTATE = STATE.with_name("labs.json")          # per-lab session ids + the lab that answered last
+
+
+def load_labs():
+    try:
+        return json.loads(LABSTATE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_labs(d):
+    tmp = LABSTATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d))
+    os.replace(tmp, LABSTATE)
+
+
+def _sid(x):
+    return re.sub(r"[^A-Za-z0-9_-]", "_", str(x))[:80]
+
+
+def record_model(alias, resolved):
+    """The claude CLI says which model an alias really is (system/init): kept for panacea-ai's readable names (Opus 5.5)."""
+    alias = str(alias or "")
+    resolved = re.sub(r"\[.*?\]$", "", str(resolved or ""))
+    if alias not in ("opus", "sonnet", "haiku") or not re.match(r"^claude-" + alias + r"-", resolved):
+        return
+    path = HOME / ".cache" / "panacea-ai" / "claude-resolved.json"
+    try:
+        cur = json.loads(path.read_text()) if path.exists() else {}
+        if cur.get(alias) != resolved:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({**cur, alias: resolved}))
+    except (OSError, ValueError):
+        pass
+
+
+class LiveSink:
+    """What a non-Claude lab shows in the chat: remarks, tool rows, the plan and approval cards, all written to
+    live.json in the format the island already renders for Claude."""
+    def __init__(self, live):
+        self.live, self.cur, self.cur_think, self.last = live, None, None, 0.0
+
+    @property
+    def stopped(self):
+        return RUN["stopped"]
+
+    def _ts(self):
+        return round(time.time() - self.live["started"], 1)
+
+    def _write(self, force=False):
+        now = time.time()
+        if force or now - self.last > 0.15:
+            self.last = now
+            write_live(self.live)
+
+    def say(self, t):
+        t = t.strip()
+        if not t:
+            return
+        if self.cur is None:
+            self.nseg = getattr(self, "nseg", 0) + 1       # stable id: the chat keeps a growing remark as one step
+            self.cur = {"k": "text", "t": "", "ts": self._ts(), "id": "r%d-%d" % (int(self.live.get("started", 0)), self.nseg)}
+            STEPS.append(self.cur)
+        self.cur["t"] = t[:4000]
+        self._write()
+
+    def say_end(self):
+        if self.cur is not None:
+            self._write(True)
+        self.cur = None
+
+    def think(self, t):
+        if not t.strip():
+            return
+        if self.cur_think is None:
+            self.cur_think = {"k": "think", "t": ""}
+            STEPS.append(self.cur_think)
+        self.cur_think["t"] = t.strip()[-600:]
+        self._write()
+
+    def tool(self, tid, label, detail="", name="tool"):
+        self.say_end()
+        self.cur_think = None
+        STEPS.append({"k": "tool", "n": name, "t": str(label)[:300], "id": _sid(tid), "d": str(detail)[:1000],
+                      "done": False, "ts": self._ts()})
+        self.live["n"] = self.live.get("n", 0) + 1
+        self._write(True)
+
+    def tool_call(self, tid, name, inp, title=""):
+        """A tool call in Claude's own vocabulary (providers.normalize_call): the very same step Claude's would be."""
+        inp = inp if isinstance(inp, dict) else {}
+        self.tool(tid, label_of(name, inp), detail_of(name, inp), name)
+
+    def tool_update(self, tid, name, inp, title=""):
+        tid = _sid(tid)
+        inp = inp if isinstance(inp, dict) else {}
+        for st in reversed(STEPS):
+            if st.get("id") == tid and st.get("k") == "tool":
+                st.update({"n": name, "t": label_of(name, inp)[:300], "d": detail_of(name, inp)})
+                break
+        self._write(True)
+
+    def tool_done(self, tid, out="", err=False):
+        tid = _sid(tid)
+        for st in reversed(STEPS):
+            if st.get("id") == tid and st.get("k") in ("tool", "card"):
+                if st["k"] == "tool":
+                    st.update({"done": True, "out": str(out)[:800], "err": bool(err)})
+                else:
+                    st["ok"] = not err
+                if err:
+                    self.live["nerr"] = self.live.get("nerr", 0) + 1
+                break
+        self._write(True)
+
+    def plan(self, todos):
+        self.live["todos"] = todos
+        self._write(True)
+
+    def approve(self, name, inp, tuid="", why=""):
+        """The island's approval card (and notification) for this lab. -> allow | deny | timeout."""
+        tid = _sid(tuid)
+        why = why or next((st.get("t", "") for st in reversed(STEPS) if st.get("k") == "text"), "")
+        inp = dict(inp)
+        if why and not inp.get("description"):
+            inp["description"] = why
+        res = AM.ask(name, inp, tid, dict(META))
+        choice = "allow" if res.get("behavior") == "allow" else ("timeout" if "No answer" in str(res.get("message")) else "deny")
+        title, body, _ = AM.describe(name, inp)
+        try:
+            f = CACHE / f"decision-{tid}.json"
+            if f.exists():
+                choice = json.loads(f.read_text()).get("choice") or choice
+                f.unlink()
+        except (OSError, ValueError):
+            pass
+        card = {"title": title, "body": str(body)[:300], "decision": choice, "ok": True}
+        CARDS.append(card)
+        self.live["cards"] = CARDS[-8:]
+        for i, st in enumerate(STEPS):
+            if st.get("k") == "tool" and st.get("id") == tid:
+                STEPS[i] = {"k": "card", "id": tid, **card}
+                break
+        else:
+            STEPS.append({"k": "card", "id": tid, **card})
+        self._write(True)
+        return "allow" if choice == "allow" else "deny"
+
+
+class _ProcShim:
+    """Lets interrupt() / the stop button treat a provider's agent like Claude's process."""
+    def __init__(self, provider):
+        self.p = provider
+    def _proc(self):
+        return getattr(getattr(self.p, "rpc", None), "proc", None)
+    def poll(self):
+        pr = self._proc()
+        return None if pr is None else pr.poll()
+    def send_signal(self, sig):
+        pass                                          # the agent is asked to cancel through RUN["cancel"]
+    def kill(self):
+        pr = self._proc()
+        if pr and pr.poll() is None:
+            pr.kill()
+
+
+def mcp_for_acp():
+    """The tools every model gets, as MCP servers: the browser and the notebook, only the ones switched on."""
+    ab, out = P.abilities(), []
+    if ab["web"] and CLAUDEZILLA.exists():
+        cz = json.loads(run_config()[0]).get("mcpServers", {}).get("claudezilla")
+        if cz:
+            out.append({"name": "claudezilla", "command": cz["command"], "args": cz["args"],
+                        "env": [{"name": k, "value": str(v)} for k, v in (cz.get("env") or {}).items()]})
+    if ab["notebook"]:
+        out.append({"name": "panacea-notebook", "command": sys.executable or "/usr/bin/python3",
+                    "args": ["-I", str(HERE / "notebook-mcp.py")], "env": []})
+    return out
+
+
+def new_live(at):
+    live = {"busy": True, "steps": [], "started": time.time(), "at": at, **META}
+    STEPS[:] = []
+    live["steps"] = STEPS
+    RUN["live"] = live
+    RUN["turns"] = RUN.get("turns", 0) + 1
+    write_live(live)
+    return live
+
+
+def lab_prompt(prompt, lab, resume, prev_lab):
+    """A new session (or another lab answered last): it starts with the system brief and the end of the journal."""
+    if resume and prev_lab == lab:
+        return prompt
+    ab = P.abilities()
+    head = SYSTEM + ("\n\n" + notebook() if ab["notebook"] else "") + "\n\n" + profile()
+    tail = journal_tail(6000)
+    return (f"<instructions>\n{head}\n</instructions>\n\n"
+            + (f"(The end of your shared journal, for context:)\n{tail}\n\n" if tail else "")
+            + f"(New message:)\n{prompt}")
+
+
+def ask_other(prompt, lab, model, live):
+    """One chat turn on a non-Claude lab -> reply. Raises ProviderError."""
+    labs_st = load_labs()
+    prev = labs_st.get("last_lab")
+    sess = (labs_st.get("sessions") or {}).get(lab)
+    order = P.credentials(lab)
+    sink = LiveSink(live)
+    last_err = None
+    for i, cred in enumerate(order):
+        provider = P.make(lab, cred)
+        RUN.update(proc=_ProcShim(provider), stopped=False, open=False, pending=0, said=[], cancel=provider.cancel)
+        try:
+            reply, new_sess = provider.run_turn(lab_prompt(prompt, lab, sess, prev), model, sess, sink,
+                                                mcp=mcp_for_acp() if isinstance(provider, (P.AcpProvider, P.CodexProvider)) else [])
+        except P.ProviderError as e:
+            last_err = e
+            if e.kind in ("signedOut", "credits", "badKey") and i + 1 < len(order):
+                sink.say(f"{P.lab_name(lab)}'s {cred} didn't work ({e.kind}); trying the {order[i + 1]}.")
+                sink.say_end()
+                continue
+            raise
+        finally:
+            RUN["proc"] = None
+        st = load_labs()
+        st.setdefault("sessions", {})[lab] = new_sess
+        save_labs(st)
+        return reply
+    raise last_err
+
+
+def claude_env():
+    """Account first (as today) unless Settings > AI says key first and there is one in the keyring."""
+    if P.use_first() != "key":
+        return None
+    k = P.key_of("claude")
+    return dict(os.environ, ANTHROPIC_API_KEY=k) if k else None
+
+
+def run_chat(msgs, req_model, at):
+    """One chat turn, routed to the lab in the model id (a bare opus/sonnet/haiku is Claude, as ever).
+    -> (answer, meta) where meta carries lab, model, switched and err for the island."""
+    lab, model = P.split_model(req_model)
+    META.update(lab=lab, labName=P.lab_name(lab), model=model)
+    # who answers goes into live.json FIRST, before the journal, profile, credentials or any CLI start-up: the island's
+    # thinking line, card and marks read it, and must never see an older (or default) lab
+    RUN["live"] = {"busy": True, "steps": [], "started": time.time(), "at": at, **META}
+    STEPS[:] = []
+    RUN["live"]["steps"] = STEPS
+    write_live(RUN["live"])
+    prev = load_labs().get("last_lab") or ("claude" if load_state().get("session_id") else None)
+    meta = {"lab": lab, "labName": P.lab_name(lab), "model": model,
+            "switched": {"from": prev, "fromName": P.lab_name(prev), "to": lab, "toName": P.lab_name(lab)} if prev and prev != lab else None,
+            "err": None}
+    text = text_of(msgs[-1].get("content"))
+    seed, after, versus = None, None, None
+    live = None
+    sk = SK.parse(text)
+    if sk:                                       # the central registry: a skill works the same on every model
+        skill, name, args = sk
+        if not args and skill["mode"] != "prompt":
+            return f"Usage: /{name} {skill['argument-hint']}", meta
+        if skill["mode"] == "prompt":
+            text = SK.expand(skill, args)
+        else:
+            live = new_live(at)
+            sink = LiveSink(live)
+            panel = skill["models"] or SK.default_panel()
+            if skill["mode"] == "second-opinion":
+                panel = [m for m in panel if P.split_model(m)[0] != lab][:1]
+                after = (panel, args)
+                text = SK.expand(skill, args)
+            else:
+                results = SK.run_panel(SK.expand(skill, args), panel, sink)
+                if skill["mode"] == "versus":
+                    versus = SK.versus_reply(results)
+                else:
+                    text = SK.synthesis_prompt(SK.expand(skill, args), results)
+                    seed = list(STEPS)
+    if versus is not None:
+        return versus, meta
+    msgs2 = msgs[:-1] + [{**msgs[-1], "content": text}]
+    try:
+        if lab == "claude":
+            try:
+                answer = ask_claude(msgs2, model, seed=seed, env=claude_env())
+            except RuntimeError as e:
+                # signed out / over its limit on the account and there is a key: try the key once
+                if P.classify(str(e)) in ("signedOut", "credits") and P.use_first() != "key" and P.key_of("claude"):
+                    answer = ask_claude(msgs2, model, seed=seed, env=dict(os.environ, ANTHROPIC_API_KEY=P.key_of("claude")))
+                else:
+                    raise
+        else:
+            live = live or new_live(at)
+            answer = ask_other(text_of(msgs2[-1].get("content")), lab, model, live)
+    except P.ProviderError as e:
+        meta["err"] = {"kind": e.kind, "lab": e.lab, "labName": P.lab_name(e.lab), "detail": e.detail}
+        return P.sentence(e.kind, e.lab) or f"{P.lab_name(e.lab)} error: {e.detail}", meta
+    except RuntimeError as e:
+        kind = P.classify(str(e))
+        meta["err"] = {"kind": kind, "lab": lab, "labName": P.lab_name(lab), "detail": str(e)[:300]}
+        return (P.sentence(kind, lab) if kind != "other" else f"{P.lab_name(lab)} bridge error: {e}"), meta
+    if after and after[0] and not RUN["stopped"]:          # second-opinion: another lab checks the answer
+        sink = LiveSink(RUN.get("live") or live or new_live(at))
+        q = f"Question: {after[1]}\n\nAnswer given by {P.lab_name(lab)}:\n{answer}\n\nCheck this answer: say what is right, what is wrong or missing, in a few lines."
+        sink.tool("panel-" + after[0][0], "Asking " + SK.label(after[0][0]) + " to check", q[:600], "panel")
+        txt, err = SK.ask_one(after[0][0], q)
+        sink.tool_done("panel-" + after[0][0], txt or P.sentence(err, P.split_model(after[0][0])[0]), bool(err))
+        if txt:
+            answer += f"\n\n---\n\n**Second opinion, {SK.label(after[0][0])}:**\n\n{txt}"
+    # the lab that answered last, for "Switched to X" and for the next turn's handoff
+    st = load_labs()
+    st["last_lab"] = lab
+    save_labs(st)
+    return answer, meta
+
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -791,7 +1162,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {"error": "not found"})
         if not secrets.compare_digest(self.headers.get("Authorization", ""), "Bearer " + TOKEN):
             return self.reply(401, {"error": "bad token"})
-        at = None
+        at, msgs, meta = None, [], {"lab": "claude", "labName": "Claude", "model": "", "switched": None, "err": None}
         try:
             n = int(self.headers.get("Content-Length", "0"))
             req = json.loads(self.rfile.read(min(n, 50 * 1024 * 1024)))
@@ -799,7 +1170,7 @@ class Handler(BaseHTTPRequestHandler):
             at = (msgs[-1] if msgs else {}).get("at")
             with LOCK:
                 CARDS.clear()
-                answer = ask_claude(msgs, req.get("model", ""))
+                answer, meta = run_chat(msgs, req.get("model", ""), at)
         except subprocess.TimeoutExpired:
             answer = "Claude took too long (over 10 minutes) and was stopped."
         except Exception as e:
@@ -813,10 +1184,10 @@ class Handler(BaseHTTPRequestHandler):
         # so nothing changes when it finishes (the last remark is usually the reply itself,
         # so it's left out)
         timeline = [st for st in STEPS if st.get("k") in ("text", "tool", "card", "you")]
-        if msgs and not str(answer).startswith("Claude bridge error"):
+        if msgs and not meta.get("err") and not str(answer).startswith(("Claude bridge error", "Claude took too long")):
             said = "".join(f"\n\n(While Claude worked:) {t}" for t in RUN.get("said", []))
             journal_add(text_of(msgs[-1].get("content")) + said, answer,
-                        [st.get("t", "") for st in STEPS if st.get("k") == "tool"])
+                        [st.get("t", "") for st in STEPS if st.get("k") == "tool"], who=meta.get("labName") or "Claude")
         if timeline and timeline[-1].get("k") == "text" and not timeline[-1].get("p") and answer.strip().startswith(timeline[-1]["t"][:200]):
             timeline.pop()
         # with it: the run's plan, how long it took, how many steps (the chat's summary row) and the context size
@@ -824,10 +1195,13 @@ class Handler(BaseHTTPRequestHandler):
         run = {"todos": lv.get("todos") or [], "n": lv.get("n", 0), "nerr": lv.get("nerr", 0), "agents": lv.get("agents", 0),
                "secs": round(time.time() - lv["started"], 1) if lv.get("started") else None, "ctx": lv.get("ctx")}
         write_live({"busy": False, "steps": [],
-                    "last": {"at": at, "answer": answer, "cards": CARDS[-8:], "timeline": timeline[-200:], "run": run}})
+                    "last": {"at": at, "answer": answer, "cards": CARDS[-8:], "timeline": timeline[-200:], "run": run,
+                             "lab": meta["lab"], "labName": meta["labName"], "model": meta["model"],
+                             "switched": meta["switched"], "err": meta["err"]}})
         self.reply(200, {"object": "chat.completion",
                          "choices": [{"index": 0, "finish_reason": "stop",
-                                      "message": {"role": "assistant", "content": answer}}]})
+                                      "message": {"role": "assistant", "content": answer}}],
+                         "panacea": {k: meta[k] for k in ("lab", "labName", "model", "switched", "err")}})
 
 
 if __name__ == "__main__":

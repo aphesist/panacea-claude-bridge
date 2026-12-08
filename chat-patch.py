@@ -25,9 +25,17 @@ import sys
 
 QML = os.path.expanduser("~/.config/panacea/ChatView.qml")
 PRISTINE = QML + ".pristine"
-VERSION = "v72"
+VERSION = "v85"
 TAG_PREFIX = "// panacea-local chat patch "
 TAG = TAG_PREFIX + VERSION
+
+def _zc(text):
+    """v-corners: every plain rounded surface becomes a PkSquircle (screens/mod_zcorners.py)."""
+    import importlib.util as _u
+    _p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "screens", "mod_zcorners.py")
+    _s = _u.spec_from_file_location("mod_zcorners", _p); _m = _u.module_from_spec(_s); _s.loader.exec_module(_m)
+    return _m.convert(text)[0]
+
 
 HEADER = '''        // ''' + TAG + ''': the model switcher (one segmented control) and a new-chat button.
         // No logo or title here: the island's own tab already says Chat, and the
@@ -341,7 +349,7 @@ Item {
                 Column {
                     id: apHead; x: apCritter.width + 10; width: parent.width - x; spacing: 2
                     Text { width: parent.width; wrapMode: Text.Wrap; textFormat: Text.PlainText
-                           text: "Claude wants to " + st.cardTitle.charAt(0).toLowerCase() + st.cardTitle.slice(1)
+                           text: "AI wants to " + st.cardTitle.charAt(0).toLowerCase() + st.cardTitle.slice(1)
                            color: st.light ? st.t.onInk : st.t.fg; font { family: st.t.font; pixelSize: st.t.tLabel + 1; weight: Font.DemiBold } }
                     Text { visible: st.askTag.length > 0; width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText
                            text: st.askTag; color: st.light ? Qt.rgba(0, 0, 0, 0.5) : st.t.muted
@@ -1103,8 +1111,8 @@ REPLACEMENTS = [
     # Enter sends, Shift+Enter = new line (Ctrl+Enter still sends)
     ("else if ((event.modifiers & Qt.ControlModifier) && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) { view.send(); event.accepted = true; }",
      "else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && !(event.modifiers & Qt.ShiftModifier)) { view.send(); event.accepted = true; }"),
-    ('text: view.sys.tr("Сообщение…")', 'text: "Message Claude…"'),
-    ('text: view.sys.tr("Спросите что угодно")', 'text: "Ask Claude anything"'),
+    ('text: view.sys.tr("Сообщение…")', 'text: "Message AI…"'),
+    ('text: view.sys.tr("Спросите что угодно")', 'text: "Ask anything"'),
     ('text: view.sys.tr("Добавьте адрес API, модель и ключ в настройках лаунчера.")',
      'text: "Enter to send · Shift+Enter for a new line"'),
 ]
@@ -1142,7 +1150,7 @@ POST = [
     readonly property var palette: [
         { name: "clear",   description: "Start a new chat",                  argumentHint: "",        local: true },
         { name: "model",   description: "Switch model",                      argumentHint: "opus · sonnet · haiku", local: true },
-        { name: "stop",    description: "Stop Claude, keep the conversation", argumentHint: "",       local: true },
+        { name: "stop",    description: "Stop the AI, keep the conversation", argumentHint: "",       local: true },
         { name: "compact", description: "Summarize the chat to free up room", argumentHint: "" },
         { name: "context", description: "How full the conversation is",      argumentHint: "" },
         { name: "usage",   description: "Your plan usage this week",         argumentHint: "" },
@@ -1290,7 +1298,7 @@ POST = [
                 anchors.fill: parent; anchors.leftMargin: 14; anchors.rightMargin: 7; spacing: 6
                 Column {
                     Layout.fillWidth: true; spacing: 2
-                    Text { text: view.queue.length === 1 ? "Queued · sends when Claude finishes" : view.queue.length + " queued · sent together when Claude finishes"
+                    Text { text: view.queue.length === 1 ? "Queued · sends when the AI finishes" : view.queue.length + " queued · sent together when the AI finishes"
                            color: view.sys.colMuted; font { pixelSize: 11; family: view.sys.fontBody } }
                     Text { width: parent.width; elide: Text.ElideRight; maximumLineCount: 1; textFormat: Text.PlainText
                            text: String(view.queue[view.queue.length - 1] || "").replace(/\s*\n\s*/g, " ")
@@ -1739,6 +1747,8 @@ UX9 = [
     ("Layout.preferredWidth: 82; Layout.preferredHeight: 32; radius: view.rInner\n", "Layout.preferredWidth: 82; Layout.preferredHeight: 32; radius: height / 2\n", 1),
     ("Layout.preferredWidth: 32; Layout.preferredHeight: 32; radius: view.rInner\n", "Layout.preferredWidth: 32; Layout.preferredHeight: 32; radius: height / 2\n", 1),
     ("    Rectangle {\n        id: modelMenuBox\n", "    PkSquircle {\n        id: modelMenuBox\n", 1),
+    # the skeleton bubble: G2 too (the toolbar buttons are circles by now)
+    ("                            Rectangle { anchors.right: parent.right; width: parent.width * 0.42; height: 38; radius: view.boxR;", "                            PkSquircle { anchors.right: parent.right; width: parent.width * 0.42; height: 38; radius: view.boxR;", 1),
 ]
 # the helper types' text (written as files): (dict, name, old, new, count)
 V61_HELPERS = [
@@ -1748,8 +1758,10 @@ V61_HELPERS = [
     ("V49", "PanaceaClaudeShelf.qml", "\nRectangle {\n    id: sf\n", "\nPkSquircle {   // v61: G2\n    id: sf\n", 1),
     ("V49", "PanaceaClaudeBlock.qml", "        Rectangle {\n            id: bubble\n", "        PkSquircle {\n            id: bubble\n", 1),
     ("EXTRA", "PanaceaClaudeStep.qml", "            Rectangle {\n                id: youBubble\n", "            PkSquircle {\n                id: youBubble\n", 1),
+    ("EXTRA", "PanaceaClaudeFile.qml", "        Rectangle { id: imgMask; anchors.fill: parent; radius: f.r;", "        PkSquircle { id: imgMask; anchors.fill: parent; radius: f.r; color: \"#ffffff\";", 1),
+    ("EXTRA", "PanaceaClaudeFile.qml", "        Rectangle {   // until it loads (or if it can't)\n            anchors.fill: parent; radius: f.r;", "        PkSquircle {   // until it loads (or if it can't)\n            anchors.fill: parent; radius: f.r;", 1),
     ("EXTRA", "PanaceaClaudeStep.qml", "    Rectangle {\n        id: ask\n", "    PkSquircle {   // v61: G2\n        id: ask\n", 1),
-    ("EXTRA", "PanaceaClaudeStep.qml", "(apMore.visible ? apMore.height + 2 : 0); radius: st.t.rSmall + 2\n", "(apMore.visible ? apMore.height + 2 : 0); radius: st.t.rControl\n", 1),
+    ("EXTRA", "PanaceaClaudeStep.qml", "(apMore.visible ? apMore.height + 2 : 0); radius: st.t.rSmall + 2\n", "(apMore.visible ? apMore.height + 2 : 0); radius: st.t.concentric(st.t.rSurface, 14)   // inside the card at its 14 padding\n", 1),
 ]
 def apply_v61_helpers():
     for d, name, old, new, n in V61_HELPERS:
@@ -1904,7 +1916,7 @@ UX10 = [
                     }
                     PkIcon { visible: parent.on; anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
                              sys: view.sys; name: "check"; size: 14; color: view.sys.colFg }
-""", """                    width: menuCol.width; height: 40; radius: view.rInner
+""", """                    width: menuCol.width; height: 40; radius: view.sys.pk.concentric(view.boxR, 6)
                     color: mMa.pressed ? view.sys.pk.pressed : mMa.containsMouse ? view.sys.pk.selected : "transparent"
                     PkIcon { visible: parent.on; x: 6; anchors.verticalCenter: parent.verticalCenter
                              sys: view.sys; name: "check"; size: 14; active: true; color: view.sys.colFg }
@@ -2314,9 +2326,35 @@ V69_NEW = """    // v49: the model menu, over the toolbar's pill
         parent: view.Window.window ? view.Window.window.contentItem : view
         sys: view.sys; host: modelPill
         lead: 22; rowH: 30; minWidth: 240
-        readonly property int cur: { var id = view.sys.cfg.aiModel || "opus"; for (var i = 0; i < view.models.length; i++) if (view.models[i].id === id) return i; return 0; }
-        items: view.models.map(m => ({ id: m.id, text: m.name, hint: m.note, checked: m.id === (view.sys.cfg.aiModel || "opus") }))
-        onChosen: (i, id) => { view.sys.cfg.aiModel = id; view.sys.saveCfg(); view.modelMenu = false; input.forceActiveFocus(); }
+        // v81 (round 5): grouped by lab - a greyed static logo + the lab's name, then its current models; labs not signed in
+        // are a dimmed row "Sign in" (opens Settings > AI). Selecting writes the bridge's id (opus | lab:model).
+        readonly property int cur: { var it = modelMenuBox.items; for (var i = 0; i < it.length; i++) if (it[i].checked) return i; return 0; }
+        items: {
+            var out = [], cur = String(view.sys.cfg.aiModel || "opus").replace(/^claude:/, ""), labs = ["claude", "openai", "grok", "copilot", "gemini", "openrouter"];
+            for (var q = 0; q < labs.length; q++) {
+                var L = labs[q], info = aiBe.lab(L), nm = info && info.name ? info.name : L, ms = [];
+                for (var k = 0; k < view.models.length; k++) if (view.models[k].lab === L) ms.push(view.models[k]);
+                if (ms.length) {
+                    out.push({ id: "hdr:" + L, text: nm, enabled: false, lab: L, logo: true });
+                    for (var j = 0; j < ms.length; j++) out.push({ id: ms[j].id, text: ms[j].name, checked: ms[j].id === cur, lab: L });
+                } else if (L !== "openrouter" && !aiBe.connected(L)) out.push({ id: "signin:" + L, text: nm, hint: "Sign in", lab: L, logo: true, dim: true });
+            }
+            return out;
+        }
+        onChosen: (i, id) => {
+            if (id.indexOf("signin:") === 0) { view.modelMenu = false; view.sys.openSettingsAt("ai"); return; }
+            view.sys.cfg.aiModel = id; view.sys.saveCfg(); view.modelMenu = false; input.forceActiveFocus();
+        }
+        Repeater {   // the lab logos sit in the check column of their header rows (static, greyed)
+            model: modelMenuBox.items.length
+            delegate: AiLogo {
+                required property int index
+                readonly property var o: modelMenuBox.items[index]
+                visible: !!(o && o.logo); labId: o ? o.lab : "claude"; grey: true; size: 14
+                opacity: o && o.dim ? 0.6 : 1
+                x: modelMenuBox.pad + 6; y: modelMenuBox.pad + modelMenuBox.rowTop(index) + (modelMenuBox.rowH - 14) / 2
+            }
+        }
         onShownChanged: if (!shown) view.modelMenu = false
         Component.onDestruction: modelMenuBox.shown = false
     }
@@ -2351,6 +2389,8 @@ V70_NEW = """    // v51: the message list fades out at its edges, only where the
     Binding { target: scroll.contentItem; property: "layer.enabled"; value: view.service === "chat" && scroll.contentHeight > scroll.height + 1 }
     Binding { target: scroll.contentItem; property: "layer.effect"; value: threadFadeC }
     Component { id: threadFadeC; PkScrollFade { flick: scroll.contentItem; len: 56 } }
+    Binding { target: scroll.contentItem; property: "boundsBehavior"; value: Flickable.DragAndOvershootBounds }
+    PkRubber { parent: scroll.contentItem; view: scroll.contentItem }   // Apple's scroll resistance (ui/PkRubber.qml)
 """
 
 
@@ -2367,22 +2407,62 @@ def apply_v70(out):
 # The header's two icons float over it; the fade there is frosted glass (PkScrollFade.headLen). A spacer
 # keeps the first message below the header.
 V72 = [
+    # v73: the box's own text runs to its edges - a tight fade on top, a deeper one under its buttons -
+    # and what you type is marked up (PkInputMarks)
+    ("                x: 15; y: 12; width: parent.width - 30; height: composer.inputH\n",
+     "                x: 15; y: 1; width: parent.width - 30; height: parent.height - 2\n"),
+    ("                    contentWidth: width; contentHeight: Math.max(height, input.contentHeight)\n",
+     "                    contentWidth: width; contentHeight: Math.max(height, 11 + input.contentHeight + 45)\n"
+     "                    boundsBehavior: Flickable.StopAtBounds\n"
+     "                    layer.enabled: inputScroll.contentHeight > inputScroll.height + 1\n"
+     "                    layer.effect: PkScrollFade { flick: inputScroll; len: 50; headLen: 13 }\n"),
+    ("                        id: input; focus: true; width: inputScroll.width; height: contentHeight\n"
+     "                        color: view.sys.colFg; ",
+     "                        id: input; focus: true; width: inputScroll.width; height: contentHeight\n"
+     "                        y: 11\n"
+     "                        cursorDelegate: Rectangle { id: caret; width: 1.5; color: view.sys.colFg; visible: input.cursorVisible\n"
+     "                            SequentialAnimation on opacity { loops: Animation.Infinite; running: caret.visible\n"
+     "                                PauseAnimation { duration: 500 } PropertyAction { value: 0 } PauseAnimation { duration: 500 } PropertyAction { value: 1 } } }\n"
+     "                        color: marks.needed ? \"transparent\" : view.sys.colFg; "),
+    ("                            if (cursorRectangle.y + cursorRectangle.height > inputScroll.contentY + inputScroll.height) inputScroll.contentY = cursorRectangle.y + cursorRectangle.height - inputScroll.height;\n"
+     "                            else if (cursorRectangle.y < inputScroll.contentY) inputScroll.contentY = cursorRectangle.y;\n",
+     "                            var top = cursorRectangle.y + 11, bottom = top + cursorRectangle.height;\n"
+     "                            if (bottom > inputScroll.contentY + inputScroll.height - 45) inputScroll.contentY = Math.max(0, bottom - inputScroll.height + 45);\n"
+     "                            else if (top < inputScroll.contentY + 11) inputScroll.contentY = Math.max(0, top - 11);\n"),
+    ("                    Text { anchors.verticalCenter: parent.verticalCenter; visible: !input.text; text: \"Message AI",
+     "                    PkInputMarks { id: marks; edit: input; ink: view.sys.colFg }\n"
+     "                    Text { y: 13; visible: !input.text; text: \"Message AI"),
     ("            id: chatHead\n", "            id: chatHead\n            z: 3\n"),
     ("            id: scroll\n            Layout.fillWidth: true; Layout.fillHeight: true\n",
      "            id: scroll\n            Layout.fillWidth: true; Layout.fillHeight: true\n"
-     "            readonly property real under: (chatHead.on ? chatHead.height + 10 : 0)\n"
+     "            readonly property real under: (chatHead.on ? chatHead.height + 32 : 0)\n"
      "            Layout.topMargin: -under\n"
-     "            Layout.bottomMargin: -10   // down to the box: the fade ends on its edge\n"),
+     "            readonly property real over: (attachFlow.visible ? attachFlow.height + 10 : 0) + (shelfBox.visible ? shelfBox.height + 10 : 0)   // files and the picture shelf float over the thread\n"
+     "            property real lastOver: 0\n"
+     "            Layout.bottomMargin: -22 - over   // behind the box's top edge: the fade ends on it\n"),
     ("                y: scroll.topPadding; height: scroll.availableHeight\n",
      "                y: scroll.under; height: scroll.availableHeight - scroll.under\n"),
     ("            Column {\n                width: scroll.availableWidth; spacing: 22\n",
      "            Column {\n                width: scroll.availableWidth; spacing: 22\n"
-     "                bottomPadding: 10\n"
+     "                bottomPadding: 22 + scroll.over\n"
      "                Item { width: 1; height: Math.max(0, scroll.under - 22) }\n"),
     ("PkScrollFade { flick: scroll.contentItem; len: 56 }",
-     "PkScrollFade { flick: scroll.contentItem; len: 32; headLen: scroll.under + 8 }"),
+     "PkScrollFade { flick: scroll.contentItem; len: 36 + scroll.over; headLen: scroll.under + 44 }"),
     ("        x: scroll.x - 2; y: scroll.y; width: scroll.width + 4; height: scroll.height\n",
-     "        x: scroll.x - 2; y: scroll.y + scroll.under; width: scroll.width + 4; height: scroll.height - scroll.under - 10\n"),
+     "        x: scroll.x - 2; y: scroll.y + scroll.under; width: scroll.width + 4; height: scroll.height - scroll.under - scroll.over - 22\n"),
+    ("        Flow {\n            visible: view.service === \"chat\" && view.attachments.length > 0\n",
+     "        Flow {\n            id: attachFlow\n            visible: view.service === \"chat\" && view.attachments.length > 0\n"),
+    # attaching doesn't scroll the thread (it slides under the files); everything else still follows
+    ("                if (contentItem && contentItem.contentY >= lastH - availableHeight - 40)\n"
+     "                    contentItem.contentY = Math.max(0, contentHeight - availableHeight);\n"
+     "                lastH = contentHeight;\n",
+     "                var grew = over > lastOver && lastH > 0, slack = Math.max(over, lastOver);\n"
+     "                lastOver = over;\n"
+     "                if (!grew && contentItem && contentItem.contentY >= lastH - availableHeight - 40 - slack)\n"
+     "                    contentItem.contentY = Math.max(0, contentHeight - availableHeight);\n"
+     "                lastH = contentHeight;\n"),
+    ("        Item {\n            Layout.fillWidth: true\n            readonly property bool on: view.service === \"chat\" && view.shelfOpen && view.images.length > 0\n",
+     "        Item {\n            id: shelfBox\n            Layout.fillWidth: true\n            readonly property bool on: view.service === \"chat\" && view.shelfOpen && view.images.length > 0\n"),
 ]
 
 
@@ -2394,6 +2474,66 @@ def apply_v72(out):
         out = out.replace(old, new)
     return out
 # ==== v72 (end) ====
+
+
+# ==== v78: AI accounts (onboarding when nobody is signed in, error cards, a greyed static Claude logo on the model) ====
+V78 = [
+    # the model, "Opus": Claude's STATIC logo, greyed (the animated critter is for notifications, the thinking bubble and approval cards only)
+    ('                        id: modelRow; anchors.centerIn: parent; spacing: 4\n',
+     '                        id: modelRow; anchors.centerIn: parent; spacing: 4\n'
+     '                        AiLogo { labId: view.modelLab; grey: true; size: 14; anchors.verticalCenter: parent.verticalCenter }   // panacea-local chat patch v81: the active lab\n'),
+    # the chat's state of accounts, "Connect an AI" over the chat while nobody is signed in or a sign-in is running, and the error card
+    ('    // v49: the model menu, over the toolbar\'s pill\n',
+     r"""    // panacea-local chat patch v78: accounts. AiBackend asks ~/.local/bin/panacea-ai; nobody signed in (twice in a row) -> "Connect an AI"
+    AiBackend { id: aiBe; polling: view.visible && view.service === "chat" }
+    Rectangle {
+        anchors.fill: parent; z: 60; color: "#000"
+        visible: view.service === "chat" && aiBe.loaded && (!aiBe.anySignedIn || aiBe.flowState !== "idle")
+        MouseArea { anchors.fill: parent; hoverEnabled: true; onWheel: wheel => wheel.accepted = true }
+        AiConnect { anchors.fill: parent; sys: view.sys; be: aiBe }
+    }
+    property var aiErr: null
+    // a failed reply, said plainly: signed out / out of credits / offline (anything else stays the plain reply)
+    function classifyErr(a) {
+        var s = String(a).toLowerCase();
+        if (/log ?in|sign ?in|signed out|unauthorized|\b401\b|authenticat|oauth|token.*(expired|invalid)|session (ended|expired)/.test(s))
+            return { t: "Claude signed you out", b: "Your session ended. Sign in again to keep going.", f: "Sign in again", fi: "", k: "auth" };
+        if (/credit|billing|balance|quota|\b402\b|insufficient/.test(s))
+            return { t: "Out of credits", b: "Your Anthropic credits are used up. Top up to continue.", f: "Add credits", fi: "arrow-square-out", k: "credits" };
+        if (/offline|network|enotfound|econnrefused|timed out|timeout|unreachable|connection|fetch failed|dns|no output from claude/.test(s))
+            return { t: "You're offline", b: "The AI can't be reached. It works again as soon as you're back online.", f: "Try again", fi: "", k: "offline" };
+        return null;
+    }
+    AiErrCard {
+        visible: !!view.aiErr && view.service === "chat" && !view.busy
+        z: 40; sys: view.sys; lab: "claude"
+        x: 12; width: view.width - 24; y: view.height - composer.height - 24 - height
+        title: view.aiErr ? view.aiErr.t : ""; body: view.aiErr ? view.aiErr.b : ""; fix: view.aiErr ? view.aiErr.f : ""; fixIcon: view.aiErr ? view.aiErr.fi : ""
+        alt: "Open AI settings"
+        onFixClicked: {
+            var k = view.aiErr.k; view.aiErr = null;
+            if (k === "auth") aiBe.login("claude");
+            else if (k === "credits") Quickshell.execDetached(["xdg-open", "https://console.anthropic.com/settings/billing"]);
+            else { var m = view.sys.islandChatMessages; for (var i = m.length - 1; i >= 0; i--) if (m[i].role === "user") { input.text = m[i].content; break; } input.forceActiveFocus(); }
+        }
+        onAltClicked: { view.aiErr = null; view.sys.openSettingsAt("ai"); }
+    }
+    // v49: the model menu, over the toolbar's pill
+"""),
+    ('        view.busy = false; view.fallbackAnswer = "";\n    }\n',
+     '        view.busy = false; view.fallbackAnswer = "";\n'
+     '        view.aiErr = String(answer).indexOf("Error:") === 0 ? view.classifyErr(answer) : null;   // panacea-local chat patch v78\n    }\n'),
+    ('        if ((!msg && !attachments.length) || busy) return;\n',
+     '        if ((!msg && !attachments.length) || busy) return;\n        view.aiErr = null;   // panacea-local chat patch v78\n'),
+]
+def apply_v78(out):
+    for old, new in V78:
+        if out.count(old) != 1:
+            print(f"chat-patch: v78 anchor not found ({old.strip()[:40]!r}) - untouched", file=sys.stderr)
+            return None
+        out = out.replace(old, new)
+    return out
+# ==== v78 (end) ====
 
 
 def read(p):
@@ -2851,6 +2991,7 @@ function spanSecs(steps) {
 function stepKey(s) {
     if (!s) return "";
     if (s.k === "tool" || s.k === "card") return s.k + ":" + (s.id || youKey(s));
+    if (s.k === "text" && s.id) return "text:" + s.id;      // v83: a remark that grows while it streams (other labs) is one step, not one per snapshot
     return s.k + ":" + (s.p || "") + ":" + youKey(s);
 }
 // everything seen so far + the bridge's current window (which may have dropped older steps):
@@ -2889,7 +3030,10 @@ function blocks(steps, answer) {
         if (isAgent(s) && s.id) byAgent[s.id] = into;
     }
     var a = String(answer || "").trim();      // the final reply is the message itself: not twice
-    if (a && out.length && out[out.length - 1].k === "text" && out[out.length - 1].t.trim() === a) out.pop();
+    while (a && out.length && out[out.length - 1].k === "text") {     // v85: also a streamed first part of it ("This")
+        var lt = out[out.length - 1].t.trim();
+        if (lt === a || (lt && a.indexOf(lt) === 0)) out.pop(); else break;
+    }
     return out;
 }
 '''
@@ -4735,7 +4879,7 @@ UX7 = [
                                 else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && !(event.modifiers & Qt.ShiftModifier)) { if (view.pickerShown) view.complete(true); else view.send(); event.accepted = true; }
                             }
                         }
-                        Text { anchors.verticalCenter: parent.verticalCenter; visible: !input.text; text: "Message Claude…"; color: view.sys.colMuted; font { family: view.sys.fontBody; pixelSize: 13 } }
+                        Text { anchors.verticalCenter: parent.verticalCenter; visible: !input.text; text: "Message AI…"; color: view.sys.colMuted; font { family: view.sys.fontBody; pixelSize: 13 } }
                     }
                 }
                 Rectangle {   // v39: the mic; while it listens, a white check that ends it
@@ -4832,7 +4976,7 @@ UX7 = [
                             }
                         }
                     }
-                    Text { anchors.verticalCenter: parent.verticalCenter; visible: !input.text; text: "Message Claude…  (/ for commands)"; color: view.sys.colMuted; font { family: view.sys.fontBody; pixelSize: 13 } }
+                    Text { anchors.verticalCenter: parent.verticalCenter; visible: !input.text; text: "Message AI…  (/ for commands)"; color: view.sys.colMuted; font { family: view.sys.fontBody; pixelSize: 13 } }
                     // v49: the best command match in grey, right after what you typed (Tab takes it)
                     Text {
                         visible: view.ghost.length > 0
@@ -5189,8 +5333,193 @@ import "PanaceaClaudeSteps.js" as Steps   // v52
 # ==== v49 (end) ====
 
 
+# ==== v80: every model speaks as itself (multi-lab bridge: panacea-claude-bridge docs/PROVIDERS.md) ====
+# The bridge tags every run with lab / labName / model (live.json, approval.json, the reply's live.last with
+# switched + err). The chat reads them: the model menu lists the connected labs' models (ids "lab:model"; a bare
+# opus/sonnet/haiku stays Claude), each AI message carries its lab's static logo and a "Switched to X" line, the
+# thinking line and the approval card show the lab's ANIMATED mark (PkLabMark; Claude keeps its critter) and say
+# "Grok wants to run a command", and error cards name the lab and use the bridge's error kind.
+V80_HELPERS = [
+    ("V49", "PanaceaClaudeActivity.qml", "    property string mood: \"thinking\"  // thinking | working | waiting (a card needs you)\n",
+     "    property string mood: \"thinking\"  // thinking | working | waiting (a card needs you)\n"
+     "    property string lab: \"claude\"      // v80: who is working (the animated mark and the words follow it)\n"
+     "    property string labName: \"Claude\"\n", 1),
+    ("V49", "PanaceaClaudeActivity.qml", "(m.action || \"Thinking\")",
+     "(m.action || (lab !== \"claude\" ? labName + \" is thinking\" : \"Thinking\"))", 1),
+    ("V49", "PanaceaClaudeActivity.qml", "            PanaceaClaudeCritter {\n                id: critter\n                visible: ac.live\n",
+     "            PkLabMark {   // v80: another lab's animated mark in its place (Claude keeps the critter)\n"
+     "                visible: ac.live && ac.lab !== \"claude\"\n"
+     "                x: head.lx; anchors.verticalCenter: parent.verticalCenter\n"
+     "                sys: ac.sys; lab: ac.lab; size: 22\n"
+     "                state: ac.mood === \"waiting\" ? \"needs\" : ac.mood === \"working\" ? \"working\" : \"thinking\"\n"
+     "            }\n"
+     "            PanaceaClaudeCritter {\n                id: critter\n                visible: ac.live && ac.lab === \"claude\"\n", 1),
+    ("EXTRA", "PanaceaClaudeStep.qml", "    property string answer: \"\"        // ask: \"\" while waiting, then allow | deny\n",
+     "    property string answer: \"\"        // ask: \"\" while waiting, then allow | deny\n"
+     "    property string lab: \"claude\"      // v80: who is asking (name + animated mark)\n"
+     "    property string labName: \"AI\"\n", 1),
+    ("EXTRA", "PanaceaClaudeStep.qml", "                PanaceaClaudeCritter { id: apCritter; y: 2; px: 2; mood: st.answer === \"\" ? \"asking\" : \"working\" }\n",
+     "                PanaceaClaudeCritter { id: apCritter; y: 2; px: 2; mood: st.answer === \"\" ? \"asking\" : \"working\"; visible: st.lab === \"claude\" }\n"
+     "                PkLabMark { y: 0; sys: st.sys; lab: st.lab; size: 22; visible: st.lab !== \"claude\"   // v80\n"
+     "                            bgc: st.light ? st.t.on : st.t.surfaceSolid; state: st.answer === \"\" ? \"needs\" : \"working\" }\n", 1),
+    ("EXTRA", "PanaceaClaudeStep.qml", "text: \"AI wants to \" + st.cardTitle", "text: st.labName + \" wants to \" + st.cardTitle", 1),
+]
+
+
+def apply_v80_helpers():
+    for d, name, old, new, n in V80_HELPERS:
+        tbl = V49_EXTRA if d == "V49" else EXTRA
+        if tbl[name].count(old) != n:
+            print(f"chat-patch: v80 helper anchor not found in {name}: {old[:50]!r} - untouched", file=sys.stderr)
+            return False
+        tbl[name] = tbl[name].replace(old, new)
+    return True
+
+
+V80 = [
+    # the model menu: Claude's three exactly as ever, then every connected lab's models
+    ('    readonly property var models: [{ id: "opus", name: "Opus", note: "deepest, slowest" },\n'
+     '                                   { id: "sonnet", name: "Sonnet", note: "fast and capable" },\n'
+     '                                   { id: "haiku", name: "Haiku", note: "fastest, lightest" }]\n',
+     '    readonly property var models: {   // panacea-local chat patch v80: + the other labs\' models ("lab:model")\n'
+     '        var out = [{ id: "opus", name: "Opus 5.5", note: "deepest, slowest", lab: "claude" },\n'
+     '                   { id: "sonnet", name: "Sonnet 5.5", note: "fast and capable", lab: "claude" },\n'
+     '                   { id: "haiku", name: "Haiku 5.5", note: "fastest, lightest", lab: "claude" }];\n'
+     '        var cl = aiBe.modelList("claude");   // v81: Claude\'s own current list (bare ids), else the three\n'
+     '        if (cl.length) { out = []; for (var c = 0; c < cl.length; c++) out.push({ id: cl[c].id, name: cl[c].name, note: "", lab: "claude" }); }\n'
+     '        var labs = ["openai", "gemini", "grok", "copilot", "openrouter"];\n'
+     '        for (var i = 0; i < labs.length; i++) {\n'
+     '            if (!aiBe.connected(labs[i])) continue;\n'
+     '            var l = aiBe.modelList(labs[i]), nm = (aiBe.lab(labs[i]) || {}).name || labs[i];\n'
+     '            for (var j = 0; j < l.length; j++) out.push({ id: labs[i] + ":" + l[j].id, name: l[j].name, note: nm, lab: labs[i] });\n'
+     '        }\n'
+     '        return out;\n'
+     '    }\n', 1),
+    ('    AiBackend { id: aiBe; polling: view.visible && view.service === "chat" }\n',
+     '    AiBackend { id: aiBe; polling: view.visible && view.service === "chat"; onLoadedChanged: if (loaded) loadAllModels() }   // v80: the model menu\n', 1),
+    # v81: the active lab (pill logo) and a name that understands "claude:opus" / "lab:model"
+    ('    readonly property string modelName: { var id = view.sys.cfg.aiModel || "opus";\n',
+     '    readonly property string modelLab: { var s = String(view.sys.cfg.aiModel || "opus"), k = s.indexOf(":"); return k > 0 ? s.slice(0, k) : "claude"; }   // v81\n'
+     '    readonly property string modelName: { var id = String(view.sys.cfg.aiModel || "opus").replace(/^claude:/, "");\n', 1),
+    ('        return String(id).charAt(0).toUpperCase() + String(id).slice(1); }\n',
+     '        id = String(id).replace(/^[a-z]+:/, ""); return id.charAt(0).toUpperCase() + id.slice(1); }   // v81\n', 1),
+    # who is working now (from the bridge's live.json)
+    ('        : ((live.steps || []).length && live.steps[live.steps.length - 1].k === "tool") ? "working" : "thinking"\n',
+     '        : ((live.steps || []).length && live.steps[live.steps.length - 1].k === "tool") ? "working" : "thinking"\n'
+     '    // v82: who is working comes from the model the message was SENT with (set at send time), then the bridge, then the picker -\n'
+     '    // never a default Claude, so no flash of the critter before the bridge reports a lab\n'
+     '    property string runLab: ""\n'
+     '    readonly property string liveLabId: view.runLab || (live && live.busy && live.lab) || view.modelLab\n'
+     '    function labTitle(id) { var l = aiBe.lab(id); return (l && l.name) || (id === "claude" ? "Claude" : String(id).charAt(0).toUpperCase() + String(id).slice(1)); }\n'
+     '    readonly property var liveLab: ({ id: view.liveLabId, name: (live && live.lab === view.liveLabId && live.labName) ? live.labName : view.labTitle(view.liveLabId), model: (live && live.model) || "" })   // panacea-local chat patch v82\n'
+     '    Connections { target: view; function onBusyChanged() { if (!view.busy) view.runLab = ""; } }\n'
+     '    // v82: "Switched to <model>" where consecutive turns use different models (known from each message, so it survives a reload)\n'
+     '    function modelKey(lab, model) { return String(lab || "claude") + ":" + String(model || "").replace(/^[a-z]+:/, ""); }\n'
+     '    function userKey(m, next) {\n'
+     '        if (m.mdl) { var s = String(m.mdl), k = s.indexOf(":"); return k > 0 ? view.modelKey(s.slice(0, k), s.slice(k + 1)) : view.modelKey("claude", s); }\n'
+     '        return next && next.role === "assistant" && next.lab ? view.modelKey(next.lab, next.model) : "";\n'
+     '    }\n'
+     '    function prettyModel(lab, mdl) {\n'
+     '        var id = lab === "claude" ? mdl : lab + ":" + mdl, ms = view.models, nm = "";\n'
+     '        for (var i = 0; i < ms.length; i++) if (ms[i].id === id) { nm = ms[i].name; break; }\n'
+     '        var ln = view.labTitle(lab);\n'
+     '        if (!nm) nm = String(mdl || "").split(/[-_ ]+/).map(function (w) { return w.charAt(0).toUpperCase() + w.slice(1); }).join(" ");\n'
+     '        return nm.toLowerCase().indexOf(ln.toLowerCase()) === 0 ? nm : (ln + (nm ? " " + nm : ""));\n'
+     '    }\n'
+     '    function switchAt(n) {\n'
+     '        var ms = view.sys.islandChatMessages, m = ms[n];\n'
+     '        if (!m || m.role !== "user") return null;\n'
+     '        var cur = view.userKey(m, ms[n + 1]);\n'
+     '        if (!cur) return null;\n'
+     '        for (var i = n - 1; i >= 0; i--) if (ms[i].role === "assistant" && ms[i].lab) {\n'
+     '            if (view.modelKey(ms[i].lab, ms[i].model) === cur) return null;\n'
+     '            var lab = cur.split(":")[0];\n'
+     '            return { lab: lab, text: "Switched to " + view.prettyModel(lab, cur.slice(lab.length + 1)) };\n'
+     '        }\n'
+     '        return null;\n'
+     '    }\n', 1),
+    # v82: the message in flight remembers the model it was sent with
+    ('        a.push({role:"user", content:msg, at:Date.now(), files:attachments.slice()});',
+     '        view.runLab = view.modelLab;   // v82\n        a.push({role:"user", content:msg, at:Date.now(), mdl:String(view.sys.cfg.aiModel || "opus"), files:attachments.slice()});', 1),
+    ('                        mood: view.statusMood\n',
+     '                        mood: view.statusMood; lab: view.liveLab.id; labName: view.liveLab.name   // v80\n', 1),
+    ('                            onChosen: c => view.answerApproval(c)\n',
+     '                            lab: view.liveLab.id; labName: view.liveLab.name   // v80\n                            onChosen: c => view.answerApproval(c)\n', 1),
+    # the reply keeps who answered; the bridge's error kind makes the card
+    ('    function finish(answer, cards, timeline, run) {\n', '    function finish(answer, cards, timeline, run, meta) {   // v80: meta = live.last (lab, model, switched, err)\n        meta = meta || {};\n', 1),
+    ('{ role: "assistant", content: answer, cards: cards || [], timeline: timeline || [], run: r, ctx: run.ctx || 0,',
+     '{ role: "assistant", content: answer, cards: cards || [], timeline: timeline || [], run: r, ctx: run.ctx || 0,\n'
+     '                 lab: meta.lab || "", labName: meta.labName || "", model: meta.model || "", switched: meta.switched || null,   // v80', 1),
+    ('        view.aiErr = String(answer).indexOf("Error:") === 0 ? view.classifyErr(answer) : null;   // panacea-local chat patch v78\n',
+     '        view.aiErr = meta.err ? view.errCard(meta.err) : (String(answer).indexOf("Error:") === 0 ? view.classifyErr(answer) : null);   // panacea-local chat patch v80\n', 1),
+    ('view.finish(l.last.answer || "Couldn\'t get a reply.", l.last.cards, l.last.timeline, l.last.run);',
+     'view.finish(l.last.answer || "Couldn\'t get a reply.", l.last.cards, l.last.timeline, l.last.run, l.last);', 1),
+    ('    function classifyErr(a) {\n',
+     '    // v80: the bridge says which lab failed and why (signedOut | badKey | credits | offline | notInstalled)\n'
+     '    function errCard(e) {\n'
+     '        var n = e.labName || "AI", l = e.lab || "claude";\n'
+     '        if (e.kind === "signedOut") return { t: n + " signed you out", b: "Your " + n + " session ended. Sign in again to keep going.", f: "Sign in again", fi: "", k: "auth", lab: l };\n'
+     '        if (e.kind === "badKey") return { t: "That " + n + " key was rejected", b: "Check the key in Settings > AI, or sign in with the account.", f: "Open AI settings", fi: "", k: "settings", lab: l };\n'
+     '        if (e.kind === "credits") return { t: "Out of credits", b: n + " has used up its credits or hit its limit. Top up, or pick another model.", f: "Add credits", fi: "arrow-square-out", k: "credits", lab: l };\n'
+     '        if (e.kind === "offline") return { t: n + " can\'t be reached", b: "It works again as soon as you\'re back online.", f: "Try again", fi: "", k: "offline", lab: l };\n'
+     '        if (e.kind === "notInstalled") return { t: n + " isn\'t installed", b: "Install it from Settings > AI, then sign in.", f: "Open AI settings", fi: "", k: "settings", lab: l };\n'
+     '        return null;\n'
+     '    }\n'
+     '    function classifyErr(a) {\n', 1),
+    ('        z: 40; sys: view.sys; lab: "claude"\n', '        z: 40; sys: view.sys; lab: view.aiErr && view.aiErr.lab ? view.aiErr.lab : "claude"   // v80\n', 1),
+    ('            var k = view.aiErr.k; view.aiErr = null;\n            if (k === "auth") aiBe.login("claude");\n            else if (k === "credits") Quickshell.execDetached(["xdg-open", "https://console.anthropic.com/settings/billing"]);\n',
+     '            var k = view.aiErr.k, el = view.aiErr.lab || "claude"; view.aiErr = null;   // v80: the lab that failed\n'
+     '            if (k === "auth") aiBe.login(el);\n'
+     '            else if (k === "settings") view.sys.openSettingsAt("ai");\n'
+     '            else if (k === "credits") Quickshell.execDetached(["xdg-open", el === "claude" ? "https://console.anthropic.com/settings/billing" : ((aiBe.lab(el) || {}).keyUrl || "https://google.com")]);\n', 1),
+    # v82: the switch line (a full-width hairline with the new model's greyed logo and "Switched to X" centred) above the
+    # message that was sent with another model; each AI reply carries its lab's greyed static logo in the left gutter
+    ('                        Repeater { model: msgItem.blocks   // v54\n',
+     '                        Item {   // panacea-local chat patch v82: "Switched to <model>"\n'
+     '                            id: swLine\n'
+     '                            readonly property var sw: msgItem.mine ? view.switchAt(msgItem.n) : null\n'
+     '                            visible: !!sw; width: msgItem.width; height: visible ? 24 : 0\n'
+     '                            Row {\n'
+     '                                id: swRow; anchors.centerIn: parent; spacing: 6\n'
+     '                                AiLogo { labId: swLine.sw ? swLine.sw.lab : "claude"; grey: true; size: 13; anchors.verticalCenter: parent.verticalCenter }\n'
+     '                                Text { anchors.verticalCenter: parent.verticalCenter; text: swLine.sw ? swLine.sw.text : ""\n'
+     '                                       color: view.sys.pk.muted; font { family: view.sys.fontFam; pixelSize: 11 } }\n'
+     '                            }\n'
+     '                            Rectangle { x: view.sys.pk.side - 8; width: Math.max(0, swRow.x - 10 - x); height: 1; anchors.verticalCenter: parent.verticalCenter; color: view.sys.pk.divider }\n'
+     '                            Rectangle { x: swRow.x + swRow.width + 10; width: Math.max(0, swLine.width - (view.sys.pk.side - 8) - x); height: 1; anchors.verticalCenter: parent.verticalCenter; color: view.sys.pk.divider }\n'
+     '                        }\n'
+     '                        Repeater { model: msgItem.blocks   // v54\n', 1),
+    ('                        readonly property int remarks: 0\n',
+     '                        readonly property int remarks: 0\n'
+     '                        readonly property bool logoOn: !mine && !cmdReply   // v82: the lab\'s greyed logo beside the reply\n', 1),
+    ('                            PanaceaClaudeText {\n                                id: reply\n',
+     '                            AiLogo { visible: msgItem.logoOn; labId: msgItem.modelData.lab || "claude"; grey: true; size: 16   // v82\n'
+     '                                     x: view.sys.pk.side; y: reply.y + 2 }\n'
+     '                            PanaceaClaudeText {\n                                id: reply\n', 1),
+    ('                                x: view.sys.pk.side; y: msgItem.cmdReply ? 34 : msgItem.worked ? 22 : 0   ' + TAG + ': side rule\n'
+     '                                width: parent.width - 2 * x\n',
+     '                                x: view.sys.pk.side + (msgItem.logoOn ? 26 : 0); y: msgItem.cmdReply ? 34 : msgItem.worked ? 22 : 0   // panacea-local chat patch v82: side rule + the logo\n'
+     '                                width: parent.width - x - view.sys.pk.side\n', 1),
+    ('                                Rectangle { width: 6; height: 6; radius: 3; color: "#d97757"; anchors.verticalCenter: parent.verticalCenter }\n',
+     '                                Rectangle { width: 6; height: 6; radius: 3; color: (msgItem.modelData.lab || "claude") === "claude" ? "#d97757" : view.sys.pk.muted; anchors.verticalCenter: parent.verticalCenter }   // v82\n', 1),
+    # notifications speak as the lab that answered
+    ('        doneSay.command = ["notify-send", "--app-name", "Panacea Claude", "-h", "int:transient:1"]',
+     '        doneSay.command = ["notify-send", "--app-name", "Panacea " + String(last.labName || "Claude"), "-h", "int:transient:1"]   // v82', 1),
+]
+
+
+def apply_v80(out):
+    for old, new, n in V80:
+        if out.count(old) != n:
+            print(f"chat-patch: v80 anchor not found ({old.strip()[:40]!r}) - untouched", file=sys.stderr)
+            return None
+        out = out.replace(old, new)
+    return out
+# ==== v80 (end) ====
+
+
 def main() -> int:
-    if not apply_v61_helpers():
+    if not apply_v61_helpers() or not apply_v80_helpers():
         return 2
     patch_chat_py()
     patch_chat_files()
@@ -5208,6 +5537,7 @@ def main() -> int:
         except OSError:
             pass
     for name, text in {**EXTRA, **V49_EXTRA}.items():   # the helper types, kept current
+        text = _zc(text)
         path = os.path.join(os.path.dirname(QML), name)
         try:
             same = read(path) == text
@@ -5319,6 +5649,15 @@ def main() -> int:
     if out is None:
         return 2
 
+    out = apply_v78(out)   # v78: accounts - onboarding, error cards, the greyed static logo
+    if out is None:
+        return 2
+
+    out = apply_v80(out)   # v80: every model speaks as itself (lab name + marks, switch line, error kinds, model menu)
+    if out is None:
+        return 2
+
+    out = _zc(out)
     if TAG_PREFIX not in src:
         write_atomic(PRISTINE, src)
     write_atomic(QML, out)
