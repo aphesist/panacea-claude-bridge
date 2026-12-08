@@ -406,6 +406,27 @@ def interrupt():
     return True
 
 
+def close_stale_run():
+    """live.json still says busy but no run exists (the bridge or the machine restarted
+    mid-answer): close it, or the chat spins forever and its stop button has nothing to stop."""
+    if not LOCK.acquire(blocking=False):   # a request is being served: not stale
+        return False
+    try:
+        live = json.loads(LIVE.read_text())
+        if not live.get("busy"):
+            return False
+        timeline = [st for st in live.get("steps") or [] if st.get("k") in ("text", "tool", "card", "you")]
+        write_live({"busy": False, "steps": [], "last": {
+            "at": live.get("at"), "cards": [], "timeline": timeline[-200:], "run": {},
+            "answer": 'Interrupted: the island restarted while Claude was working. Say "continue" to pick it up.'}})
+        (CACHE / "approval.json").write_text("{}")   # a card that was waiting has no run either
+        return True
+    except (OSError, ValueError):
+        return False
+    finally:
+        LOCK.release()
+
+
 def load_state():
     try:
         return json.loads(STATE.read_text())
@@ -743,7 +764,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.rstrip("/") == "/v1/interrupt":
             if not secrets.compare_digest(self.headers.get("Authorization", ""), "Bearer " + TOKEN):
                 return self.reply(401, {"error": "bad token"})
-            return self.reply(200, {"stopped": interrupt()})
+            return self.reply(200, {"stopped": interrupt() or close_stale_run()})
         if self.path.rstrip("/") == "/v1/inject":
             if not secrets.compare_digest(self.headers.get("Authorization", ""), "Bearer " + TOKEN):
                 return self.reply(401, {"error": "bad token"})
@@ -812,4 +833,5 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     threading.Thread(target=profile, daemon=True).start()   # fresh machine profile at startup
     threading.Thread(target=commands_loop, daemon=True).start()
+    close_stale_run()
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

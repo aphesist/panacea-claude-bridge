@@ -25,7 +25,7 @@ import sys
 
 QML = os.path.expanduser("~/.config/panacea/ChatView.qml")
 PRISTINE = QML + ".pristine"
-VERSION = "v70"
+VERSION = "v72"
 TAG_PREFIX = "// panacea-local chat patch "
 TAG = TAG_PREFIX + VERSION
 
@@ -2350,7 +2350,7 @@ V70_NEW = """    // v51: the message list fades out at its edges, only where the
     """ + TAG + """: the kit's scroll fade (PkScrollFade) on the thread's own Flickable
     Binding { target: scroll.contentItem; property: "layer.enabled"; value: view.service === "chat" && scroll.contentHeight > scroll.height + 1 }
     Binding { target: scroll.contentItem; property: "layer.effect"; value: threadFadeC }
-    Component { id: threadFadeC; PkScrollFade { flick: scroll.contentItem } }
+    Component { id: threadFadeC; PkScrollFade { flick: scroll.contentItem; len: 56 } }
 """
 
 
@@ -2363,14 +2363,61 @@ def apply_v70(out):
 # ==== v70 (end) ====
 
 
+# ==== v72: owner 2026-12-08: the thread runs under the header (never under the tabs) ====
+# The header's two icons float over it; the fade there is frosted glass (PkScrollFade.headLen). A spacer
+# keeps the first message below the header.
+V72 = [
+    ("            id: chatHead\n", "            id: chatHead\n            z: 3\n"),
+    ("            id: scroll\n            Layout.fillWidth: true; Layout.fillHeight: true\n",
+     "            id: scroll\n            Layout.fillWidth: true; Layout.fillHeight: true\n"
+     "            readonly property real under: (chatHead.on ? chatHead.height + 10 : 0)\n"
+     "            Layout.topMargin: -under\n"
+     "            Layout.bottomMargin: -10   // down to the box: the fade ends on its edge\n"),
+    ("                y: scroll.topPadding; height: scroll.availableHeight\n",
+     "                y: scroll.under; height: scroll.availableHeight - scroll.under\n"),
+    ("            Column {\n                width: scroll.availableWidth; spacing: 22\n",
+     "            Column {\n                width: scroll.availableWidth; spacing: 22\n"
+     "                bottomPadding: 10\n"
+     "                Item { width: 1; height: Math.max(0, scroll.under - 22) }\n"),
+    ("PkScrollFade { flick: scroll.contentItem; len: 56 }",
+     "PkScrollFade { flick: scroll.contentItem; len: 32; headLen: scroll.under + 8 }"),
+    ("        x: scroll.x - 2; y: scroll.y; width: scroll.width + 4; height: scroll.height\n",
+     "        x: scroll.x - 2; y: scroll.y + scroll.under; width: scroll.width + 4; height: scroll.height - scroll.under - 10\n"),
+]
+
+
+def apply_v72(out):
+    for old, new in V72:
+        if out.count(old) != 1:
+            print(f"chat-patch: v72 anchor not found ({old.strip()[:40]!r}) - untouched", file=sys.stderr)
+            return None
+        out = out.replace(old, new)
+    return out
+# ==== v72 (end) ====
+
+
 def read(p):
     with open(p, encoding="utf-8") as f:
         return f.read()
 
 
+def with_motion(p, text):
+    """The shell's motion springs (motion-patch.py), applied as the file is written, so a re-run
+    never puts a screen back on the old easings."""
+    if not p.endswith(".qml") or p.endswith(".pristine"):
+        return text
+    ns = {"__file__": os.path.join(os.path.dirname(os.path.abspath(__file__)), "motion-patch.py")}
+    if not os.path.exists(ns["__file__"]):
+        return text
+    exec(compile(open(ns["__file__"]).read().replace("\nmain()\n", "\n"), "motion", "exec"), ns)
+    out = ns["ease"](text)
+    return ns["TAG"] + out if out != text and "panacea-local motion" not in out else out
+
+
 def write_atomic(p, text):
     # In place, not tmp + rename: Quickshell's file watcher loses a file that is
     # swapped for a new one, and then never reloads the shell.
+    text = with_motion(p, text)
     with open(p, "r+" if os.path.exists(p) else "w", encoding="utf-8") as f:
         f.seek(0)
         f.write(text)
@@ -5266,6 +5313,9 @@ def main() -> int:
     if out is None:
         return 2
     out = apply_v70(out)   # v70: the thread's scroll fade is the kit's PkScrollFade (a real mask)
+    if out is None:
+        return 2
+    out = apply_v72(out)   # v72: the thread under the header
     if out is None:
         return 2
 
