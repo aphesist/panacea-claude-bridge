@@ -235,9 +235,26 @@ def cred_env(lab, cred, spec=None):
     if cred == "key":
         k = key_of(lab)
         if not k:
+            for name in spec.get("keyenv") or []:
+                if os.environ.get(name):
+                    k = os.environ[name]
+                    break
+        if not k:
             raise ProviderError("badKey", lab, "key missing from the keyring")
         for name in spec.get("keyenv") or []:
             env[name] = k
+    return env
+
+
+def build_env(lab, cred, spec=None):
+    """Full child env: strips inherited keyenv vars when using an account so env files (e.g. island-api) never hijack a subscription."""
+    spec = spec or labs()[lab]
+    env = {**os.environ, **(spec.get("env") or {})}
+    if cred == "account":
+        for name in spec.get("keyenv") or []:
+            env.pop(name, None)
+    else:
+        env.update(cred_env(lab, cred, spec))
     return env
 
 
@@ -709,7 +726,7 @@ class AcpProvider:
     def run_turn(self, prompt, model, sess, sink, mcp=None, cwd=None):
         """-> (reply, session_id). Raises ProviderError."""
         self.sink, self.model, self.final_parts, self.think = sink, model, [], ""
-        env = {**os.environ, **(self.spec.get("env") or {}), **cred_env(self.lab, self.cred, self.spec)}
+        env = build_env(self.lab, self.cred, self.spec)
         try:
             argv, servers = list(self.spec["argv"]), mcp or []
             if self.spec.get("mcpFlag") and servers:
@@ -866,7 +883,7 @@ class CodexProvider:
 
     def run_turn(self, prompt, model, sess, sink, mcp=None, cwd=None):
         self.sink = sink
-        env = {**os.environ, **(self.spec.get("env") or {}), **cred_env(self.lab, self.cred, self.spec)}
+        env = build_env(self.lab, self.cred, self.spec)
         try:
             self.rpc = Rpc(self.spec["argv"], env, str(cwd or HOME), self.lab, self._request, self._notify, header=False)
             self.rpc.call("initialize", {"clientInfo": {"name": "panacea-island", "title": "Panacea island chat", "version": "1"}}, timeout=45)
@@ -1202,9 +1219,7 @@ class ClaudeSub:
             cmd += ["--append-system-prompt", system]
         if model and model not in ("claude", "default"):
             cmd += ["--model", model]
-        env = dict(os.environ)
-        if self.cred == "key":
-            env.update(cred_env("claude", "key"))
+        env = build_env("claude", self.cred)
         try:
             r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=300, env=env, cwd=str(HOME))
         except subprocess.TimeoutExpired as e:

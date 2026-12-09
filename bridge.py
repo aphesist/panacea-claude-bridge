@@ -304,7 +304,7 @@ def refresh_commands():
     try:
         p = subprocess.Popen([CLAUDE, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                               "--verbose"], cwd=WORKDIR, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, text=True)
+                             stderr=subprocess.DEVNULL, text=True, env=claude_env())
         timer = threading.Timer(30, p.kill)
         timer.start()
         p.stdin.write(json.dumps({"type": "control_request", "request_id": "cmds",
@@ -1028,11 +1028,15 @@ def ask_other(prompt, lab, model, live):
     raise last_err
 
 
-def claude_env():
-    """Account first (as today) unless Settings > AI says key first and there is one in the keyring."""
-    if P.use_first() != "key":
-        return None
-    k = P.key_of("claude")
+def claude_env(cred=None):
+    """Build child env for Claude: explicitly strip ANTHROPIC_API_KEY for account mode so an inherited
+    systemd EnvironmentFile (island-api) never overrides the subscription login."""
+    cred = cred or ("key" if P.use_first() == "key" else "account")
+    if cred == "account":
+        env = dict(os.environ)
+        env.pop("ANTHROPIC_API_KEY", None)
+        return env
+    k = P.key_of("claude") or os.environ.get("ANTHROPIC_API_KEY")
     return dict(os.environ, ANTHROPIC_API_KEY=k) if k else None
 
 
@@ -1086,12 +1090,16 @@ def run_chat(msgs, req_model, at):
     msgs2 = msgs[:-1] + [{**msgs[-1], "content": text}]
     try:
         if lab == "claude":
+            primary = "key" if P.use_first() == "key" else "account"
+            fallback = "account" if primary == "key" else "key"
+            prim_env = claude_env(primary) or claude_env(fallback)
             try:
-                answer = ask_claude(msgs2, model, seed=seed, env=claude_env())
+                answer = ask_claude(msgs2, model, seed=seed, env=prim_env)
             except RuntimeError as e:
-                # signed out / over its limit on the account and there is a key: try the key once
-                if P.classify(str(e)) in ("signedOut", "authExpired", "credits", "rateLimited") and P.use_first() != "key" and P.key_of("claude"):
-                    answer = ask_claude(msgs2, model, seed=seed, env=dict(os.environ, ANTHROPIC_API_KEY=P.key_of("claude")))
+                # primary credential failed (signed out / over limit / credits / bad key): try the backup credential once
+                fb_env = claude_env(fallback) if P.classify(str(e)) in ("signedOut", "authExpired", "credits", "rateLimited", "badKey") else None
+                if fb_env is not None and fb_env != prim_env:
+                    answer = ask_claude(msgs2, model, seed=seed, env=fb_env)
                 else:
                     raise
         else:
