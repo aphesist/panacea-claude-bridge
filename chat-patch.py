@@ -25,7 +25,7 @@ import sys
 
 QML = os.path.expanduser("~/.config/panacea/ChatView.qml")
 PRISTINE = QML + ".pristine"
-VERSION = "v93"
+VERSION = "v94"
 TAG_PREFIX = "// panacea-local chat patch "
 TAG = TAG_PREFIX + VERSION
 
@@ -5372,19 +5372,19 @@ V80_HELPERS = [
      "(m.action || (lab !== \"claude\" ? labName + \" is thinking\" : \"Thinking\"))", 1),
     ("V49", "PanaceaClaudeActivity.qml", "            PanaceaClaudeCritter {\n                id: critter\n                visible: ac.live\n",
      "            PkLabMark {   // v80: another lab's animated mark in its place (Claude keeps the critter)\n"
-     "                visible: ac.live && ac.lab !== \"claude\"\n"
+     "                visible: ac.live && (ac.lab !== \"claude\" || (ac.sys && ac.sys.pk && ac.sys.pk.prefs.adapter.aiOrbOnly))   // v94: Settings > AI orb for every model\n"
      "                x: head.lx; anchors.verticalCenter: parent.verticalCenter\n"
      "                sys: ac.sys; lab: ac.lab; size: 22\n"
      "                state: ac.mood === \"waiting\" ? \"needs\" : ac.mood\n"
      "            }\n"
-     "            PanaceaClaudeCritter {\n                id: critter\n                visible: ac.live && ac.lab === \"claude\"\n", 1),
+     "            PanaceaClaudeCritter {\n                id: critter\n                visible: ac.live && ac.lab === \"claude\" && !(ac.sys && ac.sys.pk && ac.sys.pk.prefs.adapter.aiOrbOnly)\n", 1),
     ("EXTRA", "PanaceaClaudeStep.qml", "    property string answer: \"\"        // ask: \"\" while waiting, then allow | deny\n",
      "    property string answer: \"\"        // ask: \"\" while waiting, then allow | deny\n"
      "    property string lab: \"claude\"      // v80: who is asking (name + animated mark)\n"
      "    property string labName: \"AI\"\n", 1),
     ("EXTRA", "PanaceaClaudeStep.qml", "                PanaceaClaudeCritter { id: apCritter; y: 2; px: 2; mood: st.answer === \"\" ? \"asking\" : \"working\" }\n",
-     "                PanaceaClaudeCritter { id: apCritter; y: 2; px: 2; mood: st.answer === \"\" ? \"asking\" : \"working\"; visible: st.lab === \"claude\" }\n"
-     "                PkLabMark { y: 0; sys: st.sys; lab: st.lab; size: 22; visible: st.lab !== \"claude\"   // v80\n"
+     "                PanaceaClaudeCritter { id: apCritter; y: 2; px: 2; mood: st.answer === \"\" ? \"asking\" : \"working\"; visible: st.lab === \"claude\" && !(st.sys && st.sys.pk && st.sys.pk.prefs.adapter.aiOrbOnly) }\n"
+     "                PkLabMark { y: 0; sys: st.sys; lab: st.lab; size: 22; visible: st.lab !== \"claude\" || (st.sys && st.sys.pk && st.sys.pk.prefs.adapter.aiOrbOnly)   // v80, v94\n"
      "                            bgc: st.light ? st.t.on : st.t.surfaceSolid; state: st.answer === \"\" ? \"needs\" : \"working\" }\n", 1),
     ("EXTRA", "PanaceaClaudeStep.qml", "text: \"AI wants to \" + st.cardTitle", "text: st.labName + \" wants to \" + st.cardTitle", 1),
 ]
