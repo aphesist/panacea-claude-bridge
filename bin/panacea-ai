@@ -20,6 +20,13 @@ HOME = os.path.expanduser("~")
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", HOME + "/.cache"), "panacea-ai")
 TTL = 6 * 3600
 
+# Ensure user-local CLIs (agy, claude, grok, copilot) are always on PATH even when launched from early systemd units.
+_path_parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+for _extra in (os.path.join(HOME, ".local", "share", "mise", "shims"), os.path.join(HOME, ".local", "bin")):
+    if _extra not in _path_parts:
+        _path_parts.insert(0, _extra)
+os.environ["PATH"] = os.pathsep.join(_path_parts)
+
 # lab -> its CLI, how to sign in/out, the official install command, the key's provider
 LABS = {
     "claude": dict(name="Claude", cli="claude", login=["claude", "auth", "login"], logout=["claude", "auth", "logout"],
@@ -260,12 +267,12 @@ def agy_logout():
 
 
 def agy_login_env():
-    """Print the sign-in URL instead of opening a browser, so Settings can open it (and open it again)."""
+    """Run Antigravity in normal local desktop mode so it uses the GNOME keyring (not SSH file storage)
+    and can complete Google OAuth via the local browser redirect (with manual code paste as fallback)."""
     env = os.environ.copy()
-    env.setdefault("SSH_CONNECTION", "127.0.0.1 22 127.0.0.1 22")
-    env.setdefault("SSH_TTY", "/dev/pts/0")
-    env.pop("GEMINI_API_KEY", None)
-    env.pop("GOOGLE_API_KEY", None)
+    for k in ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT", "GEMINI_API_KEY", "GOOGLE_API_KEY", "NO_BROWSER"):
+        env.pop(k, None)
+    env.setdefault("TERM", "xterm-256color")
     env["COLUMNS"] = "2000"
     env["LINES"] = "48"
     return env
@@ -273,20 +280,37 @@ def agy_login_env():
 
 def agy_login_watch():
     """`agy` opens on a menu. Google OAuth is the first row, which is this plan's sign-in."""
-    st = {"menu": False, "ok": False}
+    st = {"menu": 0, "menu_at": 0.0, "ok": False, "last_check": 0.0, "seen_url": False, "recent": ""}
 
     def poke(text, master):
-        if not st["menu"] and "Select login method" in text:
-            st["menu"] = True
-            try:
-                os.write(master, b"\r")
-            except OSError:
-                pass
-        if "Authentication successful" in text:
+        st["recent"] = (st["recent"] + text)[-4000:]
+        if "accounts.google.com" in st["recent"]:
+            st["seen_url"] = True
+        now = time.time()
+        if not st["seen_url"] and "Select login method" in st["recent"]:
+            # Press Enter once the login menu renders; retry once after 1s if the TUI hadn't attached input yet.
+            if st["menu"] == 0 or (st["menu"] == 1 and now - st["menu_at"] >= 1.0):
+                st["menu"] += 1
+                st["menu_at"] = now
+                def _enter():
+                    try:
+                        os.write(master, b"\r")
+                    except OSError:
+                        pass
+                threading.Timer(0.25, _enter).start()
+        if "Authentication successful" in st["recent"] or "authenticated successfully" in st["recent"].lower():
             st["ok"] = True
 
     def done():
-        return st["ok"]
+        if st["ok"]:
+            return True
+        now = time.time()
+        if now - st["last_check"] >= 1.0:
+            st["last_check"] = now
+            if agy_signed_in():
+                st["ok"] = True
+                return True
+        return False
 
     return poke, done
 
@@ -317,7 +341,7 @@ URL = re.compile(r"https?://[^\s\"'<>)]+")
 CODE = re.compile(r"\b([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\b")
 
 
-def stream(argv, shell=False, timeout=900, env=None, cwd=None, done_when=None, poke=None):
+def stream(argv, shell=False, timeout=900, env=None, cwd=None, done_when=None, poke=None, open_url=False):
     out({"event": "start"})
     master, slave = pty.openpty()
     try:
@@ -334,17 +358,35 @@ def stream(argv, shell=False, timeout=900, env=None, cwd=None, done_when=None, p
     if not sys.stdin.isatty():
         def pump():
             for line in sys.stdin:
+                txt = line.rstrip("\r\n")
                 try:
-                    os.write(master, (line if line.endswith("\n") else line + "\n").encode())
+                    if txt:
+                        os.write(master, txt.encode())
+                        time.sleep(0.05)
+                    os.write(master, b"\r")
                 except OSError:
                     break
         threading.Thread(target=pump, daemon=True).start()
 
-    def stop(*_):
+    def kill_child():
         try:
             os.killpg(p.pid, signal.SIGTERM)
         except OSError:
             pass
+        try:
+            p.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def stop(*_):
+        kill_child()
         out({"event": "done", "ok": False, "cancelled": True})
         os._exit(0)
     signal.signal(signal.SIGTERM, stop)
@@ -355,7 +397,11 @@ def stream(argv, shell=False, timeout=900, env=None, cwd=None, done_when=None, p
     def take_url(s):
         for u in URL.findall(s or ""):
             if u not in seenU:
-                seenU.add(u); out({"event": "url", "url": u})
+                seenU.add(u)
+                ev = {"event": "url", "url": u}
+                if open_url:
+                    ev["open"] = True
+                out(ev)
 
     def note(line):
         nonlocal seenNeed, url_acc
@@ -367,11 +413,12 @@ def stream(argv, shell=False, timeout=900, env=None, cwd=None, done_when=None, p
             if not seenNeed:
                 seenNeed = True
                 out({"event": "need", "what": "code"})
-        if line.startswith("http"):
+        m = URL.search(line)
+        if m:
             if url_acc:
                 take_url(url_acc)
-            url_acc = line
-            if "state=" in line:
+            url_acc = m.group(0)
+            if "state=" in url_acc or "accounts.google.com" not in url_acc:
                 take_url(url_acc); url_acc = ""
         elif url_acc and re.match(r"^[A-Za-z0-9\-._~%&=+/?#:]+$", line):
             url_acc += line
@@ -394,9 +441,10 @@ def stream(argv, shell=False, timeout=900, env=None, cwd=None, done_when=None, p
                 data = ""
             if not data:
                 break
-            buf += ANSI.sub("", data)
+            clean = ANSI.sub("", data)
+            buf += clean
             if poke:
-                poke(buf, master)
+                poke(clean, master)
             while "\n" in buf:
                 line, buf = buf.split("\n", 1)
                 line = line.strip()
@@ -407,19 +455,13 @@ def stream(argv, shell=False, timeout=900, env=None, cwd=None, done_when=None, p
                 seenNeed = True
                 out({"event": "need", "what": "code"})
         if done_when and done_when():
-            try:
-                os.killpg(p.pid, signal.SIGTERM)
-            except OSError:
-                pass
+            kill_child()
             out({"event": "done", "ok": True, "code": 0})
             return
         elif p.poll() is not None:
             break
     if p.poll() is None:
-        try:
-            os.killpg(p.pid, signal.SIGTERM)
-        except OSError:
-            pass
+        kill_child()
     rc = p.wait()
     out({"event": "done", "ok": rc == 0, "code": rc})
 
@@ -658,7 +700,7 @@ def fetch_models(lab):
     if lab == "gemini":
         # the credential the chat will actually use: the account, unless a key is set to go first.
         # with `agy` installed the account list is Antigravity's, not `gemini models`.
-        signed = os.path.isfile(os.path.join(HOME, ".gemini", "oauth_creds.json"))
+        signed = agy_signed_in() if shutil.which("agy") else os.path.isfile(os.path.join(HOME, ".gemini", "oauth_creds.json"))
         prefer_key = (prefs().get("first") or prefs().get("useFirst")) == "key"
         if k and (prefer_key or not signed):
             return gemini_key_models(k), "api"
@@ -723,16 +765,19 @@ def main(a):
             if not c["login"] or not shutil.which(c["login"][0]):
                 return out({"event": "done", "ok": False, "error": "not installed"})
             if lab == "gemini" and shutil.which("agy"):
-                # Antigravity's sign-in: accept Google OAuth, open the page from here, paste the code.
-                poke, done = agy_login_watch()
+                # Antigravity's sign-in: accept Google OAuth, let agy open the browser and save to GNOME keyring.
                 try:
                     os.remove(os.path.join(CACHE, "models-gemini.json"))
                 except OSError:
                     pass
-                return stream(["agy"], env=agy_login_env(), cwd=gemini_workdir(), done_when=done, poke=poke)
+                if agy_signed_in():
+                    out({"event": "start"})
+                    return out({"event": "done", "ok": True, "code": 0})
+                poke, done = agy_login_watch()
+                return stream(["agy"], env=agy_login_env(), cwd=gemini_workdir(), done_when=done, poke=poke, open_url=False)
             if lab == "gemini":
                 return stream(["gemini"], env=gemini_login_env(), cwd=gemini_workdir(),
-                              done_when=lambda: os.path.exists(os.path.join(HOME, ".gemini", "oauth_creds.json")))
+                              done_when=lambda: os.path.exists(os.path.join(HOME, ".gemini", "oauth_creds.json")), open_url=True)
             return stream(c["login"])
         if cmd == "install":
             if not c["install"]:

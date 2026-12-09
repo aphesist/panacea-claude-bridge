@@ -3,6 +3,7 @@ Description=Panacea island chat -> Claude Code bridge (127.0.0.1:47321)
 After=default.target
 
 [Service]
+Environment=PATH=%h/.local/share/mise/shims:%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/bin
 EnvironmentFile=-%h/.config/claude-island.env
 ExecStart=/usr/bin/python3 -I %h/.local/lib/panacea-claude/bridge.py
 Restart=on-failure

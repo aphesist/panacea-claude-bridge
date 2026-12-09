@@ -18,6 +18,13 @@ HOME = pathlib.Path.home()
 CONF = pathlib.Path(os.environ.get("PANACEA_AI_CONF") or HOME / ".config/panacea-ai")
 PANACEA_AI = HOME / ".local/bin/panacea-ai"
 
+# Ensure user-local CLIs (agy, claude, grok, copilot) are on PATH even when started early by systemd.
+_path_parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+for _extra in (str(HOME / ".local/share/mise/shims"), str(HOME / ".local/bin")):
+    if _extra not in _path_parts:
+        _path_parts.insert(0, _extra)
+os.environ["PATH"] = os.pathsep.join(_path_parts)
+
 # lab -> how to run it. `kind` picks the adapter; `argv` is the agent's stdio mode; `keyenv` carries a key (only when
 # the key, not the account, is in use). Override or add labs in ~/.config/panacea-ai/providers.json (same shape).
 LABS = {
@@ -210,6 +217,12 @@ def credentials(lab, spec=None):
             "key": bool((st.get("key") or {}).get("saved")) and bool(spec.get("keyenv"))}
     order = ["key", "account"] if use_first() == "key" else ["account", "key"]
     order = [c for c in order if have[c]]
+    if not order:
+        st = status(max_age=0).get(lab) or {}
+        have = {"account": bool((st.get("account") or {}).get("signedIn")),
+                "key": bool((st.get("key") or {}).get("saved")) and bool(spec.get("keyenv"))}
+        order = ["key", "account"] if use_first() == "key" else ["account", "key"]
+        order = [c for c in order if have[c]]
     if not order:
         raise ProviderError("signedOut", lab, "no account or key")
     return order
