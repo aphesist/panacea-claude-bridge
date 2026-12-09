@@ -2,12 +2,56 @@
 """End-to-end test of the multi-lab bridge against mock agents, in a throwaway HOME (never touches the real chat,
 state, keyring or the owner's Claude). Run: python3 tests/run_tests.py"""
 import json, os, pathlib, shutil, subprocess, sys, tempfile, threading, time, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 HOME = pathlib.Path(tempfile.mkdtemp(prefix="panacea-bridge-test-"))
+os.environ["HOME"] = str(HOME)         # this process too: providers.py (imported below) must read the throwaway HOME, never the real one
+os.environ["PATH"] = f"{HOME}/.local/bin:" + os.environ.get("PATH", "")
 PORT = 47399
+ORPORT = 47398             # the mock OpenRouter API
 PY = sys.executable
 FAIL = []
+
+
+OR_SEEN = []               # what the mock OpenRouter received: (authorization header, request body)
+
+
+class MockOpenRouter(BaseHTTPRequestHandler):
+    """OpenAI-compatible /chat/completions with SSE. Words in the last user message pick the behaviour."""
+    def log_message(self, *a): pass
+    def _err(self, code, msg):
+        b = json.dumps({"error": {"message": msg, "code": code}}).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        OR_SEEN.append((self.headers.get("Authorization"), body))
+        msgs = body["messages"]
+        last_user = next(m["content"] for m in reversed(msgs) if m["role"] == "user")
+        words = str(last_user).split("(New message:)")[-1].split()
+        for w_, code, msg in (("ratelimit", 429, "Rate limit exceeded: too many requests"), ("nomodel", 404, "No endpoints found for x/y"),
+                              ("toolong", 400, "This model's maximum context length is 8192 tokens"), ("badkey", 401, "No auth credentials found"),
+                              ("nocredit", 402, "Insufficient credits")):
+            if w_ in words:
+                return self._err(code, msg)
+        self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+        def chunk(delta, finish=None):
+            self.wfile.write(("data: " + json.dumps({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}) + "\n\n").encode()); self.wfile.flush()
+        self.wfile.write(b": OPENROUTER PROCESSING\n\n")
+        tool_result = next((m for m in reversed(msgs) if m["role"] == "tool"), None)
+        if "notebook" in words and tool_result is None:
+            name = next(t["function"]["name"] for t in body.get("tools") or [] if t["function"]["name"].endswith("notebook_read"))
+            chunk({"content": "Let me look. "})
+            chunk({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": name, "arguments": ""}}]})
+            chunk({"tool_calls": [{"index": 0, "function": {"arguments": "{}"}}]}, "tool_calls")
+        else:
+            sysm = "yes" if msgs[0]["role"] == "system" else "no"
+            text = ("Notebook says: " + str(tool_result["content"])[:20].replace("\n", " ")) if tool_result else \
+                   "Echo[or/%s] sys=%s hist=%d tools=%d" % (body["model"], sysm, len(msgs), len(body.get("tools") or []))
+            for i in range(0, len(text), 8):
+                chunk({"content": text[i:i + 8]})
+            chunk({}, "stop")
+        self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush()
 
 
 def w(path, text, mode=None):
@@ -27,11 +71,15 @@ def setup(first="account", **prefs):
         "mockauth": {"name": "MockAuth", "kind": "acp", "cli": "python3", "argv": [PY, str(REPO / "tests/mock_acp_agent.py")], "keyenv": ["MOCK_KEYVAR"],
                      "env": {"MOCK_NAME": "ma", "MOCK_AUTHMETHODS": "1", "MOCK_LOG": str(HOME / "auth.log")}},
         "mockcx": {"name": "MockCodex", "kind": "codex", "cli": "python3", "argv": [PY, str(REPO / "tests/mock_codex_app_server.py")]},
+        "mockflag": {"name": "MockFlag", "kind": "acp", "cli": "python3", "argv": [PY, str(REPO / "tests/mock_acp_agent.py")],
+                     "mcpFlag": "--mcp-json", "env": {"MOCK_NAME": "mf", "MOCK_LOG": str(HOME / "flag.log")}},
+        "mockor": {"name": "MockRouter", "kind": "openrouter", "cli": None, "url": f"http://127.0.0.1:{ORPORT}/api/v1", "keyenv": ["OPENROUTER_API_KEY"]},
         "ghost": {"name": "Ghost", "kind": "acp", "cli": "no-such-cli-xyz", "argv": ["no-such-cli-xyz", "--acp"]},
     }
     w(".config/panacea-ai/providers.json", json.dumps(labs))
     w(".config/panacea-ai/prefs.json", json.dumps({"first": first, **prefs}))
-    st = {k: {"account": {"signedIn": True}, "key": {"saved": k in ("mock", "mockauth")}} for k in labs}
+    st = {k: {"account": {"signedIn": True}, "key": {"saved": k in ("mock", "mockauth", "mockor")}} for k in labs}
+    st["mockor"]["account"]["signedIn"] = False
     w(".local/bin/panacea-ai", "#!/bin/sh\necho '%s'\n" % json.dumps({"labs": st}), 0o755)
 
 
@@ -89,10 +137,28 @@ def answerer(choice, seen, many=False):
     return t
 
 
+# a stand-in for the claude CLI: records its argv, answers "ok" (or fails with the text after FAIL:) in stream-json
+w(".local/bin/claude", """#!/usr/bin/env python3
+import json, os, sys
+if "--version" in sys.argv:
+    print("2.1.339 (Claude Code)"); sys.exit(0)
+open(os.path.expanduser("~/claude-argv.json"), "w").write(json.dumps(sys.argv[1:]))
+line = sys.stdin.readline()
+prompt = json.loads(line)["message"]["content"] if line.strip() else ""
+prompt = prompt if isinstance(prompt, str) else " ".join(b.get("text", "") for b in prompt)
+print(json.dumps({"type": "system", "subtype": "init", "session_id": "fake-session"}), flush=True)
+print(json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}}), flush=True)
+if "FAIL:" in prompt:
+    print(json.dumps({"type": "result", "is_error": True, "result": prompt.split("FAIL:", 1)[1].strip(), "session_id": "fake-session"}), flush=True)
+else:
+    print(json.dumps({"type": "result", "is_error": False, "result": "ok from fake claude", "session_id": "fake-session"}), flush=True)
+""", 0o755)
 w(".local/bin/notify-send", "#!/bin/sh\necho 1\nsleep 20\n", 0o755)        # no real notifications from the test
 w(".local/bin/gdbus", "#!/bin/sh\nexit 0\n", 0o755)
 w(".local/bin/secret-tool", "#!/bin/sh\necho sk-test-fake-key\n", 0o755)
 setup()
+orsrv = ThreadingHTTPServer(("127.0.0.1", ORPORT), MockOpenRouter)
+threading.Thread(target=orsrv.serve_forever, daemon=True).start()
 proc, tok = bridge()
 try:
     r = post(tok, "mock:fast", "hello there")
@@ -244,6 +310,119 @@ try:
     check("python heredoc that only reads needs no card; one that writes does", am.risk("Bash", {"command": "python3 - << 'PY'\nimport json\nprint(json.load(open('/x')))\nPY"}) == "read"
           and am.risk("Bash", {"command": "python3 - << 'PY'\nopen('/x','w').write('1')\nPY"}) == "change")
     check("compound command with a destructive part is destructive", am.risk("Bash", {"command": "cd /tmp && rm -rf x"}) == "danger")
+
+
+    # ---------------------------------------------------------------- v87 additions
+    sys.path.insert(0, str(REPO)); import providers as PP    # (also imported again further down)
+
+    # 1. OpenAI model names (bin/panacea-ai pretty_model)
+    import importlib.machinery, importlib.util
+    _l = importlib.machinery.SourceFileLoader("panacea_ai_cli", str(REPO / "bin/panacea-ai"))
+    _sp = importlib.util.spec_from_loader("panacea_ai_cli", _l); PA = importlib.util.module_from_spec(_sp); _l.exec_module(PA)
+    names = {"gpt-5.1-codex": "GPT-5.1 Codex", "gpt-5.1-codex-max": "GPT-5.1 Codex Max", "gpt-5.1-codex-mini": "GPT-5.1 Codex Mini",
+             "gpt-5": "GPT-5", "gpt-5-mini": "GPT-5 mini", "gpt-5-nano": "GPT-5 nano", "gpt-4.1-mini": "GPT-4.1 mini", "gpt-4o": "GPT-4o",
+             "o3": "o3", "o4-mini": "o4 mini", "o3-pro": "o3 pro", "codex-mini-latest": "Codex Mini", "gpt-5-codex": "GPT-5 Codex",
+             "gpt-5.2-pro": "GPT-5.2 pro", "gpt-oss-120b": "gpt-oss 120b", "openai/gpt-5.1": "GPT-5.1",
+             "gpt-5-2025-08-07": "GPT-5", "claude-opus-5-5": "Opus 5.5", "gemini-2.5-pro": "Gemini 2.5 Pro", "grok-4.7-build-fast": "Grok 4.7 Build Fast"}
+    bad = {k: PA.pretty_model("openai", k) for k, v in names.items() if PA.pretty_model("openai", k) != v}
+    check("pretty_model: clean OpenAI names (and the other labs unchanged)", not bad, bad)
+
+    # 4. error classification (every kind), then through the bridge
+    cl = PP.classify
+    cases = [("HTTP 429 Too Many Requests: rate limit exceeded", "rateLimited"), ("Resource exhausted (429)", "rateLimited"),
+             ("Quota exceeded: out of credits", "credits"), ("Credit balance is too low", "credits"), ("insufficient_quota", "credits"),
+             ("You've hit your limit", "credits"),
+             ("The model `gpt-9` does not exist", "modelUnavailable"), ("Model not available on your plan", "modelUnavailable"),
+             ("There's an issue with the selected model (x). It may not exist or you may not have access to it.", "modelUnavailable"),
+             ("prompt is too long: 250000 tokens", "contextTooLong"), ("maximum context length is 8192 tokens", "contextTooLong"),
+             ("context_length_exceeded", "contextTooLong"),
+             ("OAuth token has expired", "authExpired"), ("refresh token invalid_grant", "authExpired"), ("HTTP 403 Forbidden", "authExpired"),
+             ("Authentication required", "signedOut"), ("Not logged in. Please run /login", "signedOut"),
+             ("ENOTFOUND api.x.ai", "offline"), ("fetch failed", "offline"),
+             ("request timed out after 60s", "timeout"), ("deadline exceeded", "timeout"),
+             ("spawn gemini ENOENT", "notInstalled"), ("process ended: panic: boom", "crashed"), ("no output from claude", "crashed"),
+             ("invalid JSON: unexpected token in protocol stream", "crashed"), ("something odd", "other")]
+    bad = {t: (cl(t, "account"), k) for t, k in cases if cl(t, "account") != k}
+    check("classify: all kinds (%d messages)" % len(cases), not bad, bad)
+    check("classify: key mode turns 401/403/invalid key into badKey", cl("Invalid API key", "key") == "badKey" and cl("Invalid API key", "account") == "signedOut" and cl("HTTP 401 Unauthorized", "key") == "badKey" and cl("403 Forbidden", "key") == "badKey" and cl("401", "account") == "signedOut")
+    check("every kind has a plain sentence", all(PP.sentence(k, "grok") for k in PP.KINDS if k != "other") and "Grok is rate limited" in PP.sentence("rateLimited", "grok"))
+    for word, kind in (("ratelimit", "rateLimited"), ("ctxlong", "contextTooLong"), ("nomodel", "modelUnavailable"), ("tokenexp", "authExpired"), ("tooslow", "timeout"), ("crash", "crashed")):
+        r = post(tok, "mock2:x", word); e = last()["err"]
+        check("bridge meta err.code for an ACP agent: " + word, e and e["code"] == kind and e["kind"] == kind and e["lab"] == "mock2" and e["labName"] == "Mock2"
+              and r["panacea"]["err"]["code"] == kind, e)
+    check("error reply text is one plain sentence", "Mock2 is rate limited" in post(tok, "mock2:x", "ratelimit")["choices"][0]["message"]["content"])
+    r = post(tok, "mockcx:gpt", "auth"); check("codex error info still maps", last()["err"]["code"] == "signedOut")
+
+    # Claude errors, through a stand-in claude CLI
+    r = post(tok, "opus", "hello"); c = r["choices"][0]["message"]["content"]
+    check("claude stand-in answers", "ok from fake claude" in c and last()["err"] is None, c)
+    for text, kind in (("API Error: 429 rate limit exceeded", "rateLimited"), ("Prompt is too long", "contextTooLong"),
+                       ("There's an issue with the selected model (opus-9). It may not exist or you may not have access to it.", "modelUnavailable"),
+                       ("OAuth token has expired", "authExpired"), ("Credit balance is too low", "credits")):
+        post(tok, "opus", "FAIL: " + text); e = last()["err"]
+        check("claude error -> %s" % kind, e and e["code"] == kind and e["lab"] == "claude" and e["labName"] == "Claude", e)
+    saved = HOME / ".local/bin/claude"; saved.rename(HOME / ".local/bin/claude.off")
+    post(tok, "opus", "hello"); e = last()["err"]
+    check("claude CLI missing -> notInstalled", e and e["code"] == "notInstalled", e)
+    (HOME / ".local/bin/claude.off").rename(saved)
+
+    # 5. CONTEXT.md: one shared brief, once per run, Claude and the other labs
+    post(tok, "opus", "second hello")
+    argv = json.loads((HOME / "claude-argv.json").read_text())
+    sysprompt = argv[argv.index("--append-system-prompt") + 1]
+    check("claude gets the shared brief exactly once", sysprompt.count("one of several AI models") == 1 and sysprompt.count("pkexec") >= 1
+          and sysprompt.count("## Skills") == 1 and "This turn you are Claude (opus)." in sysprompt and "<!--" not in sysprompt, sysprompt[:300])
+    check("the brief says what the old SYSTEM said (renders, links, approvals, pkexec, journal)", all(x in sysprompt for x in
+          ("Markdown", "inline code", "Allow/Deny", "pkexec", "journal", "/counsel", "/versus", "/second-opinion", "/tldr", "/eli5", "Switched to", "prefs `approvals`")), "")
+    check("no second copy of the old rules from notebook()", sysprompt.count("pkexec") == (REPO / "assets/CONTEXT.md").read_text().count("pkexec") and sysprompt.count("Allow/Deny") == 1, sysprompt.count("pkexec"))
+    w(".config/panacea-ai/CONTEXT.md", "<!-- hidden -->\nMy own brief: be terse.\n")
+    post(tok, "opus", "third hello")
+    sysprompt = json.loads((HOME / "claude-argv.json").read_text()); sysprompt = sysprompt[sysprompt.index("--append-system-prompt") + 1]
+    check("an edited ~/.config/panacea-ai/CONTEXT.md replaces the default (comments stripped)", "My own brief: be terse." in sysprompt and "one of several AI models" not in sysprompt and "hidden" not in sysprompt, sysprompt[:200])
+    (HOME / ".config/panacea-ai/CONTEXT.md").unlink()
+    c = post(tok, "mock2:z", "brief check")["choices"][0]["message"]["content"]       # another lab answered last: a fresh brief goes in
+    check("a lab's turn carries the brief in <instructions>, once", "fresh=yes" in c, c)
+    lines = (REPO / "assets/CONTEXT.md").read_text().count("\n")
+    check("shipped CONTEXT.md is compact (%d lines)" % lines, 20 < lines < 150)
+
+    # 3. Copilot: MCP servers handed over the way its CLI takes them
+    cfg = json.loads(PP.mcp_config_json([{"name": "panacea-notebook", "command": "/usr/bin/python3", "args": ["-I", "/x/notebook-mcp.py"], "env": []},
+                                         {"name": "claudezilla", "command": "/usr/bin/node", "args": ["/x/server.js", "--tools", "all"], "env": [{"name": "A", "value": "1"}]}]))
+    check("copilot mcp config shape (type local, command, args, env dict, tools)", cfg == {"mcpServers": {
+        "panacea-notebook": {"type": "local", "command": "/usr/bin/python3", "args": ["-I", "/x/notebook-mcp.py"], "env": {}, "tools": ["*"]},
+        "claudezilla": {"type": "local", "command": "/usr/bin/node", "args": ["/x/server.js", "--tools", "all"], "env": {"A": "1"}, "tools": ["*"]}}}, cfg)
+    check("copilot's lab spec uses --additional-mcp-config", PP.LABS["copilot"].get("mcpFlag") == "--additional-mcp-config")
+    post(tok, "mockflag:x", "hi")
+    flog = (HOME / "flag.log").read_text()
+    argv_line = json.loads(next(l for l in flog.splitlines() if l.startswith("argv "))[5:])
+    check("agent started with --mcp-json <json> carrying the notebook server", "--mcp-json" in argv_line and "panacea-notebook" in json.loads(argv_line[argv_line.index("--mcp-json") + 1])["mcpServers"], argv_line)
+    check("and session/new got no duplicate mcpServers", 'session/new mcpServers=[]' in flog, flog)
+
+    # 2. OpenRouter
+    OR_SEEN.clear()
+    r = post(tok, "mockor:acme/model-1", "hello router"); c = r["choices"][0]["message"]["content"]
+    a0, b0 = OR_SEEN[0]
+    check("openrouter: streamed text reply, model id passed through, brief as system message", c.startswith("Echo[or/acme/model-1] sys=yes") and "tools=" in c, c)
+    check("openrouter: the shared brief is the system message, once", b0["messages"][0]["role"] == "system" and b0["messages"][0]["content"].count("one of several AI models") == 1
+          and "This turn you are MockRouter (acme/model-1)." in b0["messages"][0]["content"], b0["messages"][0]["content"][:200])
+    check("openrouter: bearer key from the keyring, stream on", a0 == "Bearer sk-test-fake-key" and b0.get("stream") is True, (a0, {k: v for k, v in b0.items() if k != "messages"}))
+    check("openrouter: tools offered from the MCP servers", any(t["function"]["name"].endswith("notebook_read") for t in b0.get("tools") or []), [t["function"]["name"] for t in b0.get("tools") or []])
+    check("openrouter: live.last carries lab + model", last()["lab"] == "mockor" and last()["labName"] == "MockRouter" and last()["model"] == "acme/model-1" and last()["err"] is None, last())
+    r = post(tok, "mockor:acme/model-1", "again"); c2 = r["choices"][0]["message"]["content"]
+    check("openrouter: history kept between turns (resumed, no new brief)", "hist=4" in c2 and "sys=yes" in c2, c2)
+    r = post(tok, "mockor:acme/model-1", "notebook please"); c3 = r["choices"][0]["message"]["content"]; tl = last()["timeline"]
+    check("openrouter: tool call runs the MCP tool (notebook_read) and the model sees the result", c3.startswith("Notebook says:") and "Island notebook" in c3, c3)
+    check("openrouter: the tool shows as a finished step, no card for a notebook tool", any(s["k"] == "tool" and s.get("done") and not s.get("err") for s in tl) and not any(s["k"] == "card" for s in tl), tl)
+    for word, kind in (("ratelimit", "rateLimited"), ("nomodel", "modelUnavailable"), ("toolong", "contextTooLong"), ("badkey", "badKey"), ("nocredit", "credits")):
+        post(tok, "mockor:acme/model-1", word); e = last()["err"]
+        check("openrouter HTTP error -> %s" % kind, e and e["code"] == kind and e["lab"] == "mockor", e)
+    OR_SEEN.clear(); t0 = PP.make("mockor").ask_once("quick question", "acme/m", "be brief")
+    check("openrouter ask_once (co-op sub-turn): no tools, own system prompt", t0.startswith("Echo[or/acme/m] sys=yes") and "tools=0" in t0 and not OR_SEEN[0][1].get("tools"), t0)
+    setup(counselModels=["mockor:a", "mock2:b"])
+    c = post(tok, "mock:fast", "/versus what is 2+2")["choices"][0]["message"]["content"]
+    check("openrouter joins co-op panels", "## MockRouter (a)" in c and "Echo[or/a]" in c, c)
+    setup()
+    check("openrouter lab is listed by the real credentials()", PP.credentials("mockor") == ["key"])
 
     # stop
     res = {}

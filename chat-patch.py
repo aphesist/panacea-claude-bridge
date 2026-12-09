@@ -25,7 +25,7 @@ import sys
 
 QML = os.path.expanduser("~/.config/panacea/ChatView.qml")
 PRISTINE = QML + ".pristine"
-VERSION = "v85"
+VERSION = "v87"
 TAG_PREFIX = "// panacea-local chat patch "
 TAG = TAG_PREFIX + VERSION
 
@@ -864,12 +864,11 @@ Item {
                 lineHeight: 1.15
             }
             // the copy mark: an icon, a check for a moment once copied
-            Text {
+            PkIcon {
                 id: copyMark
                 anchors.right: parent.right; anchors.rightMargin: 11; y: 10
-                text: cb.done ? "✓" : String.fromCodePoint(0xF018F)
+                sys: md.sys; name: cb.done ? "check" : "copy"; size: 14
                 color: cb.done || cbMa.containsMouse ? md.fg : (md.sys ? md.sys.colMuted : "grey")
-                font { family: md.sys ? md.sys.fontFam : "monospace"; pixelSize: 13 }
             }
             Timer { id: cbDone; interval: 1400; onTriggered: cb.done = false }
             MouseArea {
@@ -1577,10 +1576,9 @@ UX2 = [
                                 Behavior on opacity { NumberAnimation { duration: 140 } }
                                 Row {
                                     id: copyRow; anchors.centerIn: parent; spacing: 5
-                                    Text { anchors.verticalCenter: parent.verticalCenter
-                                           text: msgBody.copied ? "✓" : String.fromCodePoint(0xF018F)
-                                           color: copyMa.containsMouse || msgBody.copied ? view.sys.colFg : view.sys.colMuted
-                                           font { family: view.sys.fontFam; pixelSize: 12 } }
+                                    PkIcon { anchors.verticalCenter: parent.verticalCenter
+                                             sys: view.sys; name: msgBody.copied ? "check" : "copy"; size: 13
+                                             color: copyMa.containsMouse || msgBody.copied ? view.sys.colFg : view.sys.colMuted }
                                     Text { anchors.verticalCenter: parent.verticalCenter
                                            text: msgBody.copied ? "Copied" : "Copy"
                                            color: copyMa.containsMouse || msgBody.copied ? view.sys.colFg : view.sys.colMuted
@@ -2086,7 +2084,6 @@ UX11 = [
             Behavior on color { ColorAnimation { duration: 150 } }
             Item {
                 id: inputArea""", 1),
-    ("""text: msgBody.copied ? "✓" : String.fromCodePoint(0xF018F)""", """text: String.fromCodePoint(msgBody.copied ? 0xF012C : 0xF018F)   """ + TAG + """: the bold check""", 1),
 ]
 
 
@@ -2326,22 +2323,37 @@ V69_NEW = """    // v49: the model menu, over the toolbar's pill
         parent: view.Window.window ? view.Window.window.contentItem : view
         sys: view.sys; host: modelPill
         lead: 22; rowH: 30; minWidth: 240
-        // v81 (round 5): grouped by lab - a greyed static logo + the lab's name, then its current models; labs not signed in
-        // are a dimmed row "Sign in" (opens Settings > AI). Selecting writes the bridge's id (opus | lab:model).
+        // labs first. A lab is listed only when it is signed in or has a key. Click one to open its models.
+        property string menuLab: ""   // "" = the labs; a lab id = that lab's models
         readonly property int cur: { var it = modelMenuBox.items; for (var i = 0; i < it.length; i++) if (it[i].checked) return i; return 0; }
+        escapeBack: menuLab !== ""
+        onBacked: { menuLab = ""; hot = -1; typed = ""; }
         items: {
-            var out = [], cur = String(view.sys.cfg.aiModel || "opus").replace(/^claude:/, ""), labs = ["claude", "openai", "grok", "copilot", "gemini", "openrouter"];
+            var out = [], curId = String(view.sys.cfg.aiModel || "opus").replace(/^claude:/, "");
+            var labs = ["claude", "openai", "grok", "copilot", "gemini", "openrouter"], groups = [];
             for (var q = 0; q < labs.length; q++) {
                 var L = labs[q], info = aiBe.lab(L), nm = info && info.name ? info.name : L, ms = [];
                 for (var k = 0; k < view.models.length; k++) if (view.models[k].lab === L) ms.push(view.models[k]);
-                if (ms.length) {
-                    out.push({ id: "hdr:" + L, text: nm, enabled: false, lab: L, logo: true });
-                    for (var j = 0; j < ms.length; j++) out.push({ id: ms[j].id, text: ms[j].name, checked: ms[j].id === cur, lab: L });
-                } else if (L !== "openrouter" && !aiBe.connected(L)) out.push({ id: "signin:" + L, text: nm, hint: "Sign in", lab: L, logo: true, dim: true });
+                if (ms.length) groups.push({ lab: L, name: nm, models: ms });
             }
+            var picked = null;
+            if (menuLab) { for (var g = 0; g < groups.length; g++) if (groups[g].lab === menuLab) picked = groups[g]; }
+            if (!picked) {
+                for (var g2 = 0; g2 < groups.length; g2++) {
+                    var here = false;
+                    for (var j = 0; j < groups[g2].models.length; j++) if (groups[g2].models[j].id === curId) here = true;
+                    out.push({ id: "lab:" + groups[g2].lab, text: groups[g2].name, lab: groups[g2].lab, logo: !here, stay: true, checked: here, hint: "›" });
+                }
+                return out;
+            }
+            out.push({ id: "back:", text: picked.name, lab: picked.lab, logo: true, stay: true, hint: "Back" });
+            for (var j2 = 0; j2 < picked.models.length; j2++)
+                out.push({ id: picked.models[j2].id, text: picked.models[j2].name, checked: picked.models[j2].id === curId, lab: picked.lab });
             return out;
         }
         onChosen: (i, id) => {
+            if (id.indexOf("lab:") === 0) { menuLab = id.slice(4); hot = -1; typed = ""; return; }
+            if (id === "back:") { menuLab = ""; hot = -1; typed = ""; return; }
             if (id.indexOf("signin:") === 0) { view.modelMenu = false; view.sys.openSettingsAt("ai"); return; }
             view.sys.cfg.aiModel = id; view.sys.saveCfg(); view.modelMenu = false; input.forceActiveFocus();
         }
@@ -2361,7 +2373,7 @@ V69_NEW = """    // v49: the model menu, over the toolbar's pill
     Connections {
         target: view
         function onModelMenuChanged() {
-            if (view.modelMenu) { if (!modelMenuBox.shown) modelMenuBox.openAt(modelPill, modelRow.x, modelPill.height / 2, modelMenuBox.cur); }
+            if (view.modelMenu) { modelMenuBox.menuLab = ""; if (!modelMenuBox.shown) modelMenuBox.openAt(modelPill, modelRow.x, modelPill.height / 2, modelMenuBox.cur); }
             else modelMenuBox.dismiss(true);
         }
     }
@@ -5351,7 +5363,7 @@ V80_HELPERS = [
      "                visible: ac.live && ac.lab !== \"claude\"\n"
      "                x: head.lx; anchors.verticalCenter: parent.verticalCenter\n"
      "                sys: ac.sys; lab: ac.lab; size: 22\n"
-     "                state: ac.mood === \"waiting\" ? \"needs\" : ac.mood === \"working\" ? \"working\" : \"thinking\"\n"
+     "                state: ac.mood === \"waiting\" ? \"needs\" : ac.mood\n"
      "            }\n"
      "            PanaceaClaudeCritter {\n                id: critter\n                visible: ac.live && ac.lab === \"claude\"\n", 1),
     ("EXTRA", "PanaceaClaudeStep.qml", "    property string answer: \"\"        // ask: \"\" while waiting, then allow | deny\n",
@@ -5381,17 +5393,19 @@ V80 = [
     ('    readonly property var models: [{ id: "opus", name: "Opus", note: "deepest, slowest" },\n'
      '                                   { id: "sonnet", name: "Sonnet", note: "fast and capable" },\n'
      '                                   { id: "haiku", name: "Haiku", note: "fastest, lightest" }]\n',
-     '    readonly property var models: {   // panacea-local chat patch v80: + the other labs\' models ("lab:model")\n'
-     '        var out = [{ id: "opus", name: "Opus 5.5", note: "deepest, slowest", lab: "claude" },\n'
-     '                   { id: "sonnet", name: "Sonnet 5.5", note: "fast and capable", lab: "claude" },\n'
-     '                   { id: "haiku", name: "Haiku 5.5", note: "fastest, lightest", lab: "claude" }];\n'
-     '        var cl = aiBe.modelList("claude");   // v81: Claude\'s own current list (bare ids), else the three\n'
-     '        if (cl.length) { out = []; for (var c = 0; c < cl.length; c++) out.push({ id: cl[c].id, name: cl[c].name, note: "", lab: "claude" }); }\n'
-     '        var labs = ["openai", "gemini", "grok", "copilot", "openrouter"];\n'
+     '    readonly property var models: {   // panacea-local chat patch v80: only a signed-in lab, or one with a key\n'
+     '        var out = [], labs = ["claude", "openai", "gemini", "grok", "copilot", "openrouter"];\n'
+     '        var claudeFallback = [{ id: "opus", name: "Opus 5.5", note: "deepest, slowest" },\n'
+     '                              { id: "sonnet", name: "Sonnet 5.5", note: "fast and capable" },\n'
+     '                              { id: "haiku", name: "Haiku 5.5", note: "fastest, lightest" }];\n'
      '        for (var i = 0; i < labs.length; i++) {\n'
      '            if (!aiBe.connected(labs[i])) continue;\n'
      '            var l = aiBe.modelList(labs[i]), nm = (aiBe.lab(labs[i]) || {}).name || labs[i];\n'
-     '            for (var j = 0; j < l.length; j++) out.push({ id: labs[i] + ":" + l[j].id, name: l[j].name, note: nm, lab: labs[i] });\n'
+     '            if (labs[i] === "claude" && !l.length) l = claudeFallback;\n'
+     '            for (var j = 0; j < l.length; j++) {\n'
+     '                var id = labs[i] === "claude" ? l[j].id : labs[i] + ":" + l[j].id;\n'
+     '                out.push({ id: id, name: l[j].name, note: labs[i] === "claude" ? (l[j].note || "") : nm, lab: labs[i] });\n'
+     '            }\n'
      '        }\n'
      '        return out;\n'
      '    }\n', 1),
@@ -5463,6 +5477,13 @@ V80 = [
      '        if (e.kind === "credits") return { t: "Out of credits", b: n + " has used up its credits or hit its limit. Top up, or pick another model.", f: "Add credits", fi: "arrow-square-out", k: "credits", lab: l };\n'
      '        if (e.kind === "offline") return { t: n + " can\'t be reached", b: "It works again as soon as you\'re back online.", f: "Try again", fi: "", k: "offline", lab: l };\n'
      '        if (e.kind === "notInstalled") return { t: n + " isn\'t installed", b: "Install it from Settings > AI, then sign in.", f: "Open AI settings", fi: "", k: "settings", lab: l };\n'
+     '        // v86: the rest of the bridge\'s kinds (providers.KINDS), each in the same card\n'
+     '        if (e.kind === "rateLimited") return { t: n + " is rate limited", b: "Too many requests for now. Wait a minute and try again, or pick another model.", f: "Try again", fi: "", k: "retry", lab: l };\n'
+     '        if (e.kind === "modelUnavailable") return { t: n + " doesn\'t have that model", b: "It isn\'t on your plan, or it was retired. Pick another model.", f: "Pick a model", fi: "", k: "models", lab: l };\n'
+     '        if (e.kind === "contextTooLong") return { t: "This chat is too long for " + n, b: l === "claude" ? "Send /compact to trim it, or switch to a model with more room." : "Switch to a model with more room, or start a new chat.", f: "Pick a model", fi: "", k: "models", lab: l };\n'
+     '        if (e.kind === "crashed") return { t: n + " stopped unexpectedly", b: "Its helper crashed or sent something unreadable. Try again; if it keeps happening, reinstall it in Settings > AI.", f: "Try again", fi: "", k: "retry", lab: l };\n'
+     '        if (e.kind === "timeout") return { t: n + " took too long", b: "No answer came in time. Try again, or pick a faster model.", f: "Try again", fi: "", k: "retry", lab: l };\n'
+     '        if (e.kind === "authExpired") return { t: n + " needs you to sign in again", b: "Your sign-in expired and couldn\'t be renewed. Sign in again to keep going.", f: "Sign in again", fi: "", k: "auth", lab: l };\n'
      '        return null;\n'
      '    }\n'
      '    function classifyErr(a) {\n', 1),
@@ -5471,6 +5492,7 @@ V80 = [
      '            var k = view.aiErr.k, el = view.aiErr.lab || "claude"; view.aiErr = null;   // v80: the lab that failed\n'
      '            if (k === "auth") aiBe.login(el);\n'
      '            else if (k === "settings") view.sys.openSettingsAt("ai");\n'
+     '            else if (k === "models") view.modelMenu = true;   // v86\n'
      '            else if (k === "credits") Quickshell.execDetached(["xdg-open", el === "claude" ? "https://console.anthropic.com/settings/billing" : ((aiBe.lab(el) || {}).keyUrl || "https://google.com")]);\n', 1),
     # v82: the switch line (a full-width hairline with the new model's greyed logo and "Switched to X" centred) above the
     # message that was sent with another model; each AI reply carries its lab's greyed static logo in the left gutter

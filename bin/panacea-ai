@@ -13,7 +13,7 @@
 Keys live only in the keyring (secret-tool: service panacea-ai, lab <lab>), never in a file, never on a
 command line and never in any output (only a masked hint). Passwords never reach Panacea: each CLI signs in itself.
 """
-import json, os, pty, re, select, shutil, signal, subprocess, sys, time, threading
+import fcntl, json, os, pty, re, select, shutil, signal, struct, subprocess, sys, termios, time, threading
 import urllib.request, urllib.error
 
 HOME = os.path.expanduser("~")
@@ -28,8 +28,8 @@ LABS = {
     "openai": dict(name="ChatGPT", cli="codex", login=["codex", "login", "--device-auth"], logout=["codex", "logout"],
                    install="npm install -g @openai/codex", keyName="OpenAI",
                    keyUrl="https://platform.openai.com/api-keys", hasKey=True),
-    "gemini": dict(name="Gemini", cli="gemini", login=["gemini"], logout=None,
-                   install="npm install -g @google/gemini-cli", keyName="Gemini",
+    "gemini": dict(name="Gemini", cli="agy", login=["agy"], logout=None,
+                   install="curl -fsSL https://antigravity.google/cli/install.sh | bash", keyName="Gemini",
                    keyUrl="https://aistudio.google.com/apikey", hasKey=True),
     "copilot": dict(name="GitHub Copilot", cli="copilot", login=["copilot", "login"], logout=None,
                     install="npm install -g @github/copilot", keyName="", keyUrl="", hasKey=False),
@@ -78,9 +78,9 @@ def clean_env():
     return e
 
 
-def run(argv, timeout=8, stdin=None, env=None):
+def run(argv, timeout=8, stdin=None, env=None, cwd=None):
     try:
-        p = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout, env=env)
+        p = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd)
         return p.returncode, p.stdout, p.stderr
     except (OSError, subprocess.TimeoutExpired):
         return 127, "", ""
@@ -190,7 +190,9 @@ def lab_status(lab):
         elif lab == "openai":
             signed, plan = codex_status()
         elif lab == "gemini":
-            signed, plan = file_status(".gemini/oauth_creds.json", "Google account")
+            # Antigravity keeps the account in the keyring (service gemini, username antigravity).
+            # The old Gemini CLI file is not this login.
+            signed, plan = agy_signed_in(), "Antigravity"
         elif lab == "copilot":
             signed, plan = file_status(".copilot/config.json", "Copilot plan", ["logged_in_users", "last_logged_in_user", "loggedInUsers"])
         elif lab == "grok":
@@ -230,20 +232,113 @@ def status():
 
 
 # ---------------------------------------------------------------- login / install: stream a CLI's lines
+def gemini_workdir():
+    d = os.path.join(HOME, ".local", "share", "panacea-ai", "gemini")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def agy_signed_in():
+    """True when Antigravity has an account in the keyring. The secret is discarded, never read."""
+    if not shutil.which("secret-tool"):
+        return False
+    try:
+        p = subprocess.run(["secret-tool", "lookup", "service", "gemini", "username", "antigravity"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+        return p.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def agy_logout():
+    rc, _, _ = run(["secret-tool", "clear", "service", "gemini", "username", "antigravity"], timeout=8)
+    try:
+        os.remove(os.path.join(CACHE, "models-gemini.json"))
+    except OSError:
+        pass
+    return rc == 0
+
+
+def agy_login_env():
+    """Print the sign-in URL instead of opening a browser, so Settings can open it (and open it again)."""
+    env = os.environ.copy()
+    env.setdefault("SSH_CONNECTION", "127.0.0.1 22 127.0.0.1 22")
+    env.setdefault("SSH_TTY", "/dev/pts/0")
+    env.pop("GEMINI_API_KEY", None)
+    env.pop("GOOGLE_API_KEY", None)
+    env["COLUMNS"] = "2000"
+    env["LINES"] = "48"
+    return env
+
+
+def agy_login_watch():
+    """`agy` opens on a menu. Google OAuth is the first row, which is this plan's sign-in."""
+    st = {"menu": False, "ok": False}
+
+    def poke(text, master):
+        if not st["menu"] and "Select login method" in text:
+            st["menu"] = True
+            try:
+                os.write(master, b"\r")
+            except OSError:
+                pass
+        if "Authentication successful" in text:
+            st["ok"] = True
+
+    def done():
+        return st["ok"]
+
+    return poke, done
+
+
+def gemini_login_env():
+    """Account sign-in, not the menu: print the page and wait for the code the page shows."""
+    sp = os.path.join(HOME, ".gemini", "settings.json")
+    os.makedirs(os.path.dirname(sp), exist_ok=True)
+    data = {}
+    try:
+        data = json.load(open(sp))
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("security", {}).setdefault("auth", {})["selectedType"] = "oauth-personal"
+    tmp = sp + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, sp)
+    env = os.environ.copy()
+    env["NO_BROWSER"] = "1"
+    return env
+
+
 URL = re.compile(r"https?://[^\s\"'<>)]+")
 CODE = re.compile(r"\b([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\b")
 
 
-def stream(argv, shell=False, timeout=900):
+def stream(argv, shell=False, timeout=900, env=None, cwd=None, done_when=None, poke=None):
     out({"event": "start"})
     master, slave = pty.openpty()
     try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 48, 2000, 0, 0))
+    except OSError:
+        pass
+    try:
         p = subprocess.Popen(["sh", "-c", argv] if shell else argv, stdin=slave, stdout=slave, stderr=slave,
-                             start_new_session=True, close_fds=True)
+                             start_new_session=True, close_fds=True, env=env, cwd=cwd)
     except OSError as e:
         os.close(master); os.close(slave)
         return out({"event": "done", "ok": False, "error": str(e)})
     os.close(slave)
+    if not sys.stdin.isatty():
+        def pump():
+            for line in sys.stdin:
+                try:
+                    os.write(master, (line if line.endswith("\n") else line + "\n").encode())
+                except OSError:
+                    break
+        threading.Thread(target=pump, daemon=True).start()
 
     def stop(*_):
         try:
@@ -254,7 +349,42 @@ def stream(argv, shell=False, timeout=900):
         os._exit(0)
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    buf, t0, seenU, seenC = "", time.time(), set(), set()
+    buf, t0, seenU, seenC, seenNeed = "", time.time(), set(), set(), False
+    url_acc = ""
+
+    def take_url(s):
+        for u in URL.findall(s or ""):
+            if u not in seenU:
+                seenU.add(u); out({"event": "url", "url": u})
+
+    def note(line):
+        nonlocal seenNeed, url_acc
+        out({"event": "line", "text": line[:300]})
+        low = line.lower()
+        if "authorization code" in low or "paste the authorization" in low:
+            if url_acc:
+                take_url(url_acc); url_acc = ""
+            if not seenNeed:
+                seenNeed = True
+                out({"event": "need", "what": "code"})
+        if line.startswith("http"):
+            if url_acc:
+                take_url(url_acc)
+            url_acc = line
+            if "state=" in line:
+                take_url(url_acc); url_acc = ""
+        elif url_acc and re.match(r"^[A-Za-z0-9\-._~%&=+/?#:]+$", line):
+            url_acc += line
+            if "state=" in url_acc:
+                take_url(url_acc); url_acc = ""
+        else:
+            if url_acc:
+                take_url(url_acc); url_acc = ""
+            if "http" not in line:
+                for c in CODE.findall(line):
+                    if c not in seenC:
+                        seenC.add(c); out({"event": "code", "code": c})
+
     while time.time() - t0 < timeout:
         r, _, _ = select.select([master], [], [], 0.5)
         if r:
@@ -265,18 +395,24 @@ def stream(argv, shell=False, timeout=900):
             if not data:
                 break
             buf += ANSI.sub("", data)
+            if poke:
+                poke(buf, master)
             while "\n" in buf:
                 line, buf = buf.split("\n", 1)
                 line = line.strip()
                 if not line:
                     continue
-                out({"event": "line", "text": line[:300]})
-                for u in URL.findall(line):
-                    if u not in seenU:
-                        seenU.add(u); out({"event": "url", "url": u})
-                for c in CODE.findall(line):
-                    if c not in seenC:
-                        seenC.add(c); out({"event": "code", "code": c})
+                note(line)
+            if not seenNeed and "authorization code" in buf.lower():
+                seenNeed = True
+                out({"event": "need", "what": "code"})
+        if done_when and done_when():
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            out({"event": "done", "ok": True, "code": 0})
+            return
         elif p.poll() is not None:
             break
     if p.poll() is None:
@@ -343,6 +479,8 @@ def pretty_model(lab, mid):
     | grok-4.7 -> Grok 4.7. Understands a bare Claude alias (opus -> the current Opus) and vendor prefixes (anthropic/...)."""
     i = str(mid or "").split("/")[-1].split(":")[0]
     i = re.sub(r"\[.*?\]$", "", i)                                        # claude-opus-5-5[1m]
+    if lab == "gemini" and i == "auto":
+        return "Auto"
     if i in CLAUDE_NOW:
         i = resolved_claude()[i]
     i = re.sub(r"-(\d{8}|\d{4}-\d{2}-\d{2})$", "", i)                       # dated snapshot suffix
@@ -354,28 +492,36 @@ def pretty_model(lab, mid):
         return m.group(3).capitalize() + " " + m.group(1) + ("." + m.group(2) if m.group(2) else "")
     if i.startswith("grok"):
         return pretty_grok(i)
-    if re.match(r"^o\d", i):
-        return i                                                           # o3, o4-mini: OpenAI writes them as is
     t = [w for w in i.split("-") if w != "latest"]
+    low = {"mini", "nano", "pro", "turbo", "preview"}
+    if re.match(r"^o\d", t[0]):                                            # o4-mini -> "o4 mini"
+        return " ".join([t[0]] + [w if w[:1].isdigit() else w.lower() for w in t[1:]])
+    if t[0] == "gpt" and len(t) > 1 and t[1] == "oss":
+        return "gpt-oss " + " ".join(t[2:]) if len(t) > 2 else "gpt-oss"
     if t[0] == "gpt" and len(t) > 1:
-        head = "GPT-" + t[1]
-        rest = t[2:]
+        head, rest = "GPT-" + t[1], t[2:]
     elif t[0] == "gemini" and len(t) > 1:
         head, rest = "Gemini " + t[1], t[2:]
-    elif re.match(r"^o\d", t[0]) or t[0] == "codex":
-        head, rest = (t[0] if t[0] != "codex" else "Codex"), t[1:]
+    elif t[0] == "codex":
+        head, rest = "Codex", t[1:]
     else:
         return str(mid)
-    low = {"mini", "nano", "turbo", "preview"}
-    return " ".join([head] + [w if w in low and head.startswith("GPT") else (w if w[:1].isdigit() else w.capitalize()) for w in rest])
+    out, prev = [head], head
+    for w in rest:
+        # size words stay lower case straight after the version (GPT-5 mini, GPT-5 pro), capitalised elsewhere (GPT-5.1 Codex Mini)
+        out.append(w if (w in low and prev == head and head.startswith("GPT")) else (w if w[:1].isdigit() else w.capitalize()))
+        prev = w
+    return " ".join(out)
 
 
 def decorate(d):
-    """Give every model its `name` from the one formatter (the API's own display names are not used: they differ per lab)."""
+    """Give every model its `name` from the one formatter (the API's own display names are not used: they differ per lab).
+    A name already set (the Antigravity CLI's own label) is kept."""
     if d.get("lab") == "openrouter":
         return d
     for m in d.get("models") or []:
-        m["name"] = pretty_model(d.get("lab"), m.get("id"))
+        if not m.get("name"):
+            m["name"] = pretty_model(d.get("lab"), m.get("id"))
         if d.get("lab") == "claude":
             m["resolved"] = resolved_claude().get(m["id"], "")
     return d
@@ -395,6 +541,91 @@ def api_seed(newest):
         json.dump({**{k: re.sub(r"-\d{8}$", "", v) for k, v in newest.items()}, **cur}, open(os.path.join(CACHE, "claude-resolved.json"), "w"))
     except OSError:
         pass
+
+
+_EFFORT = re.compile(r"-(?:low|medium|high|xhigh|max)$", re.I)
+_EFFORT_NAME = re.compile(r"\s*\((?:low|medium|high|xhigh|max)\)\s*$", re.I)
+_NONCHAT = re.compile(r"(embed|image|tts|audio|vision|learnlm)", re.I)
+
+
+def agy_model_rows(text):
+    """`agy models` prints `id<TAB>display name`, one row per effort. Collapse those to the base id
+    (agy 1.3.4 and later accepts it and uses the plan's default effort). Empty when it asks for a sign-in."""
+    if re.search(r"please sign in|not logged into antigravity", text or "", re.I):
+        return []
+    groups, order = {}, []
+    for ln in (text or "").splitlines():
+        ln = ln.strip()
+        if not ln or ln.lower().startswith("fetching") or ln.lower().startswith("error"):
+            continue
+        if "\t" in ln:
+            mid, name = ln.split("\t", 1)
+        else:
+            m = re.match(r"^(\S+)\s{2,}(\S.*)$", ln)
+            if not m:
+                continue
+            mid, name = m.group(1), m.group(2)
+        mid, name = mid.strip(), name.strip()
+        if not mid.startswith("gemini-") or _NONCHAT.search(mid):
+            continue
+        base = _EFFORT.sub("", mid)
+        disp = _EFFORT_NAME.sub("", name).strip()
+        if base not in groups:
+            groups[base] = {"id": base, "name": disp, "note": ""}
+            order.append(base)
+        elif disp and not groups[base]["name"]:
+            groups[base]["name"] = disp
+    return [groups[b] for b in order]
+
+
+def gemini_cli_models():
+    """Models this account can run. Antigravity (`agy`) when it is installed — that list is the plan's
+    Gemini 4 models. The old `gemini models` list is only used when `agy` is not installed."""
+    if shutil.which("agy"):
+        env = clean_env()
+        env.pop("FORCE_COLOR", None)
+        env.pop("GEMINI_API_KEY", None)
+        env.pop("GOOGLE_API_KEY", None)
+        env["NO_COLOR"] = "1"
+        env["NO_BROWSER"] = "1"
+        _rc, o, _err = run(["agy", "models"], timeout=60, env=env, cwd=HOME)
+        return agy_model_rows(ANSI.sub("", o))
+    if not shutil.which("gemini") or not os.path.isfile(os.path.join(HOME, ".gemini", "oauth_creds.json")):
+        return []
+    env = clean_env()
+    env.pop("FORCE_COLOR", None)
+    env["NO_COLOR"] = "1"
+    env["NO_BROWSER"] = "1"
+    rc, o, _ = run(["gemini", "models", "--output-format", "json"], timeout=60, env=env, cwd=HOME)
+    o = ANSI.sub("", o)
+    i = o.find("[")
+    if rc != 0 or i < 0:
+        return []
+    try:
+        rows = json.loads(o[i:])
+    except ValueError:
+        return []
+    skip = re.compile(r"(embed|image|tts|audio|vision|learnlm)")
+    ms, seen = [], set()
+    for m in rows if isinstance(rows, list) else []:
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("id") or m.get("modelId") or "").strip()
+        if not mid or mid in seen:
+            continue
+        # the CLI already limited this to the account; drop only the non-chat ids
+        if mid != "auto" and (not mid.startswith("gemini-") or skip.search(mid)):
+            continue
+        seen.add(mid)
+        ms.append({"id": mid, "name": "", "note": ""})
+    return ms
+
+
+def gemini_key_models(k):
+    ms = [{"id": m["name"].split("/")[-1], "name": "", "note": ""}
+          for m in api_call("gemini", k).get("models", [])
+          if "generateContent" in m.get("supportedGenerationMethods", []) and modern("gemini", m["name"].split("/")[-1])]
+    return ms
 
 
 def fetch_models(lab):
@@ -424,10 +655,20 @@ def fetch_models(lab):
             return ms, "codex CLI"
         except (OSError, ValueError):
             return [], None
-    if lab == "gemini" and k:
-        ms = [{"id": m["name"].split("/")[-1], "name": pretty_model(lab, m["name"].split("/")[-1]), "note": ""}
-              for m in api_call(lab, k).get("models", []) if "generateContent" in m.get("supportedGenerationMethods", []) and modern(lab, m["name"].split("/")[-1])]
-        return ms, "api"
+    if lab == "gemini":
+        # the credential the chat will actually use: the account, unless a key is set to go first.
+        # with `agy` installed the account list is Antigravity's, not `gemini models`.
+        signed = os.path.isfile(os.path.join(HOME, ".gemini", "oauth_creds.json"))
+        prefer_key = (prefs().get("first") or prefs().get("useFirst")) == "key"
+        if k and (prefer_key or not signed):
+            return gemini_key_models(k), "api"
+        if shutil.which("agy") or signed:
+            ms = gemini_cli_models()
+            if ms:
+                return ms, ("antigravity CLI" if shutil.which("agy") else "gemini CLI")
+        if k:
+            return gemini_key_models(k), "api"
+        return [], None
     if lab == "grok" and k:
         return [{"id": m["id"], "name": pretty_grok(m["id"]), "note": ""} for m in api_call(lab, k).get("data", []) if modern(lab, m["id"])], "api"
     if lab == "grok" and shutil.which("grok"):   # signed in with the account: the CLI lists what the plan offers
@@ -481,12 +722,25 @@ def main(a):
         if cmd == "login":
             if not c["login"] or not shutil.which(c["login"][0]):
                 return out({"event": "done", "ok": False, "error": "not installed"})
+            if lab == "gemini" and shutil.which("agy"):
+                # Antigravity's sign-in: accept Google OAuth, open the page from here, paste the code.
+                poke, done = agy_login_watch()
+                try:
+                    os.remove(os.path.join(CACHE, "models-gemini.json"))
+                except OSError:
+                    pass
+                return stream(["agy"], env=agy_login_env(), cwd=gemini_workdir(), done_when=done, poke=poke)
+            if lab == "gemini":
+                return stream(["gemini"], env=gemini_login_env(), cwd=gemini_workdir(),
+                              done_when=lambda: os.path.exists(os.path.join(HOME, ".gemini", "oauth_creds.json")))
             return stream(c["login"])
         if cmd == "install":
             if not c["install"]:
                 return out({"event": "done", "ok": False, "error": "no official installer"})
             return stream(c["install"], shell=True)
         if cmd == "logout":
+            if lab == "gemini" and shutil.which("agy"):
+                return out({"ok": agy_logout()})
             if c["logout"] and shutil.which(c["logout"][0]):
                 rc, _, _ = run(c["logout"], timeout=20)
                 return out({"ok": rc == 0})

@@ -108,7 +108,7 @@ def ask_one(model_id, prompt, system=""):
                 return P.make(lab, cred).ask_once(prompt, model, system), ""
             except P.ProviderError as e:
                 last = e
-                if e.kind not in ("signedOut", "credits", "badKey"):
+                if e.kind not in ("signedOut", "authExpired", "credits", "rateLimited", "badKey"):
                     break
         return "", last.kind if last else "other"
     except P.ProviderError as e:

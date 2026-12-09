@@ -41,34 +41,31 @@ LIVE = HOME / ".cache/panacea-claude/live.json"         # progress for the chat 
 CACHE = LIVE.parent                                       # approve-mcp.py leaves its decisions here
 TIMEOUT = 0                                              # no limit: a reply runs until done (Stop ends it); chat.py waits as long
 
-SYSTEM = (
-    "You are the sysadmin of this computer, answering in a small chat panel on its desktop "
-    "(the Panacea shell's island, Hyprland on Arch). You know the machine (profile below) and look things up "
-    "on it before guessing: check logs (journalctl), configs, package versions and running services, "
-    "and use the web for current docs and known issues. Diagnose first, then fix with the smallest change, "
-    "and say how to undo anything non-trivial. "
-    "The panel renders Markdown: paragraphs, headings (#..###), '-' and '1.' lists (nested by two spaces, '- [ ]' task "
-    "boxes), **bold**, *italic*, ~~strikethrough~~ (all of them also around `code`), > quotes, --- rules, tables, "
-    "`inline code` (shown in a colour; one click copies it) and ``` fenced blocks (shown in a box; one click copies the "
-    "whole block), and ![caption](path) on its own line, which shows a picture (or a video's first frame with a play mark) "
-    "right in the chat; a click opens it (pictures in the island viewer, videos in mpv). Put anything the owner may type, paste or look for - commands, paths, "
-    "package and service names, settings, keys - in inline code, and runnable steps in a fenced block, one command per "
-    "line, nothing else in it (no prompts like $, no comments the shell can't take). Use a list for steps or several items. "
-    "Links open on click: when the owner would want to see something rather than type it - a picture, screenshot, "
-    "document, folder, log file, web page - give it as a Markdown link with a short name, e.g. [the screenshot](~/Pictures/x.png) "
-    "or [the wiki page](https://wiki.archlinux.org/...); absolute or ~ paths open in their app, folders in the file manager. "
-    "When they'd want to paste or type it (a path for a config, a command, a value), use inline code, which copies. "
-    "Keep answers concise unless asked for detail. Attached files are given as paths you may Read. "
-    "You can search the web, read files, run commands, open apps (`hyprctl dispatch exec <app>`, `xdg-open <file-or-url>`) "
-    "and edit files. What asks first is the owner's choice (Settings > AI): by default anything that changes things "
-    "(edits, commands that change the system, deletions, posting to the network) shows them an Allow/Deny card, and "
-    "the destructive ones (deleting trees, root, disks, force pushes, removing packages, power) always do unless they "
-    "turned every question off; reading, searching and fetching never ask. A safety check may block risky "
-    "actions they didn't ask for. Before each action, say in one short sentence what you are about to do and why, "
-    "so a card can explain it. If one is denied or blocked, say so and stop; don't look for a way around it. "
-    "For anything that needs root, use `pkexec <command>` (never sudo): it asks for the password in the island. "
-    "Your memory and notes are shared with the owner's other Claude Code sessions on this machine."
-)
+# The instructions every model gets (Claude via --append-system-prompt, the other labs in an <instructions> block):
+# ~/.config/panacea-ai/CONTEXT.md, written once by install.sh from assets/CONTEXT.md and edited by the owner. If it is
+# missing the shipped default is used. HTML comments in it are not sent.
+CONTEXT_FILE = P.CONF / "CONTEXT.md"
+CONTEXT_DEFAULTS = [HERE / "CONTEXT.default.md", HERE / "assets" / "CONTEXT.md", HERE.parent / "assets" / "CONTEXT.md"]
+CONTEXT_FALLBACK = ("You are the sysadmin of this computer, answering in a small chat panel on its desktop (the Panacea shell's island, "
+                    "Hyprland on Arch). You are one of several AI models in this chat; the owner can switch between them. Diagnose first, "
+                    "fix with the smallest change, ask before anything risky, use pkexec (never sudo), never print secrets.")
+
+
+def context(lab="claude", model=""):
+    """The shared instructions plus one line on who is answering this turn."""
+    t = ""
+    for f in [CONTEXT_FILE] + CONTEXT_DEFAULTS:
+        try:
+            t = f.read_text()
+        except OSError:
+            continue
+        if t.strip():
+            break
+    t = re.sub(r"<!--.*?-->", "", t, flags=re.S).strip() or CONTEXT_FALLBACK
+    who = P.lab_name(lab) + (f" ({model})" if model and model not in ("default", lab) else "")
+    return t + f"\n\nThis turn you are {who}."
+
+
 # ----------------------------------------------------------------- memory across clears
 # One Claude for the island: the chat's "new chat" only clears the view, the same Claude
 # Code session carries on (it compacts itself when long). Beyond the session, two files:
@@ -86,13 +83,9 @@ NOTEBOOK_SEED = (
     "Claude's working notes for the Panacea island chat. Kept across cleared chats and new sessions.\n\n"
     "## In progress\n\n## Decisions and preferences\n\n## To remember\n")
 NOTEBOOK_PROMPT = (
-    "Your notebook is {nb}: your own working notes, kept across cleared chats and new sessions, and sent "
-    "with every message (below). Keep it current yourself with Edit: what is in progress and where it stands, "
-    "decisions made, what the owner asked you to keep in mind, follow-ups. Update it when something worth "
-    "carrying forward happens (not for every message), keep it short and tidy (under ~150 lines), and rewrite "
-    "or remove stale entries instead of piling up. Lasting facts about the owner or the machine still go to "
-    "your memory files as usual. Every exchange is also logged automatically in {jr}/YYYY-MM.md; when the owner "
-    "refers to something earlier that isn't in your context, search it (Grep) before saying you don't know. "
+    "Your notebook is {nb} (its content is below; every model shares it, and it is sent with every message). Keep it "
+    "current yourself with Edit, or the notebook_write tool if you have no file tools: under ~150 lines, rewriting or "
+    "removing stale entries instead of piling up. Every exchange is logged automatically in {jr}/YYYY-MM.md. "
     "The owner doesn't need to manage any of this.")
 
 
@@ -430,9 +423,12 @@ def close_stale_run():
         if not live.get("busy"):
             return False
         timeline = [st for st in live.get("steps") or [] if st.get("k") in ("text", "tool", "card", "you")]
+        lab = live.get("lab") or ""
+        who = live.get("labName") or (P.lab_name(lab) if lab else "Claude")
         write_live({"busy": False, "steps": [], "last": {
             "at": live.get("at"), "cards": [], "timeline": timeline[-200:], "run": {},
-            "answer": 'Interrupted: the island restarted while Claude was working. Say "continue" to pick it up.'}})
+            "lab": lab, "labName": who, "model": live.get("model") or "",
+            "answer": 'Interrupted: the island restarted while %s was working. Say "continue" to pick it up.' % who}})
         (CACHE / "approval.json").write_text("{}")   # a card that was waiting has no run either
         return True
     except (OSError, ValueError):
@@ -635,7 +631,7 @@ def ask_claude(messages, model, seed=None, env=None):
     # back when Claude has read it, so the bridge knows when nothing is left waiting.
     cmd = [CLAUDE, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
            "--replay-user-messages",
-           "--append-system-prompt", SYSTEM + ("\n\n" + extra if extra else "") + "\n\n" + notebook() + "\n\n" + profile(),
+           "--append-system-prompt", context("claude", model) + ("\n\n" + extra if extra else "") + "\n\n" + notebook() + "\n\n" + profile(),
            "--mcp-config", mcp, "--strict-mcp-config",
            "--permission-mode", "auto" if AM.approvals_mode() in ("risky", "never") else "default", "--settings", json.dumps({"permissions": {"ask": ask}}),
            "--permission-prompt-tool", "mcp__panacea__approve",
@@ -990,12 +986,12 @@ def new_live(at):
     return live
 
 
-def lab_prompt(prompt, lab, resume, prev_lab):
+def lab_prompt(prompt, lab, resume, prev_lab, model=""):
     """A new session (or another lab answered last): it starts with the system brief and the end of the journal."""
     if resume and prev_lab == lab:
         return prompt
     ab = P.abilities()
-    head = SYSTEM + ("\n\n" + notebook() if ab["notebook"] else "") + "\n\n" + profile()
+    head = context(lab, model) + ("\n\n" + notebook() if ab["notebook"] else "") + "\n\n" + profile()
     tail = journal_tail(6000)
     return (f"<instructions>\n{head}\n</instructions>\n\n"
             + (f"(The end of your shared journal, for context:)\n{tail}\n\n" if tail else "")
@@ -1014,11 +1010,11 @@ def ask_other(prompt, lab, model, live):
         provider = P.make(lab, cred)
         RUN.update(proc=_ProcShim(provider), stopped=False, open=False, pending=0, said=[], cancel=provider.cancel)
         try:
-            reply, new_sess = provider.run_turn(lab_prompt(prompt, lab, sess, prev), model, sess, sink,
-                                                mcp=mcp_for_acp() if isinstance(provider, (P.AcpProvider, P.CodexProvider)) else [])
+            reply, new_sess = provider.run_turn(lab_prompt(prompt, lab, sess, prev, model), model, sess, sink,
+                                                mcp=mcp_for_acp() if isinstance(provider, (P.AcpProvider, P.CodexProvider, P.OpenRouterProvider)) else [])
         except P.ProviderError as e:
             last_err = e
-            if e.kind in ("signedOut", "credits", "badKey") and i + 1 < len(order):
+            if e.kind in ("signedOut", "authExpired", "credits", "rateLimited", "badKey") and i + 1 < len(order):
                 sink.say(f"{P.lab_name(lab)}'s {cred} didn't work ({e.kind}); trying the {order[i + 1]}.")
                 sink.say_end()
                 continue
@@ -1038,6 +1034,11 @@ def claude_env():
         return None
     k = P.key_of("claude")
     return dict(os.environ, ANTHROPIC_API_KEY=k) if k else None
+
+
+def err_meta(kind, lab, detail=""):
+    """What the island needs to build an error card: `code` (= kind, one of providers.KINDS) and who failed."""
+    return {"kind": kind, "code": kind, "lab": lab, "labName": P.lab_name(lab), "detail": str(detail)[:300]}
 
 
 def run_chat(msgs, req_model, at):
@@ -1089,7 +1090,7 @@ def run_chat(msgs, req_model, at):
                 answer = ask_claude(msgs2, model, seed=seed, env=claude_env())
             except RuntimeError as e:
                 # signed out / over its limit on the account and there is a key: try the key once
-                if P.classify(str(e)) in ("signedOut", "credits") and P.use_first() != "key" and P.key_of("claude"):
+                if P.classify(str(e)) in ("signedOut", "authExpired", "credits", "rateLimited") and P.use_first() != "key" and P.key_of("claude"):
                     answer = ask_claude(msgs2, model, seed=seed, env=dict(os.environ, ANTHROPIC_API_KEY=P.key_of("claude")))
                 else:
                     raise
@@ -1097,12 +1098,19 @@ def run_chat(msgs, req_model, at):
             live = live or new_live(at)
             answer = ask_other(text_of(msgs2[-1].get("content")), lab, model, live)
     except P.ProviderError as e:
-        meta["err"] = {"kind": e.kind, "lab": e.lab, "labName": P.lab_name(e.lab), "detail": e.detail}
+        meta["err"] = err_meta(e.kind, e.lab, e.detail)
         return P.sentence(e.kind, e.lab) or f"{P.lab_name(e.lab)} error: {e.detail}", meta
     except RuntimeError as e:
         kind = P.classify(str(e))
-        meta["err"] = {"kind": kind, "lab": lab, "labName": P.lab_name(lab), "detail": str(e)[:300]}
+        meta["err"] = err_meta(kind, lab, str(e))
         return (P.sentence(kind, lab) if kind != "other" else f"{P.lab_name(lab)} bridge error: {e}"), meta
+    except subprocess.TimeoutExpired as e:
+        meta["err"] = err_meta("timeout", lab, str(e))
+        return P.sentence("timeout", lab), meta
+    except OSError as e:                                   # the CLI is missing (ENOENT) or could not start
+        kind = "notInstalled" if isinstance(e, FileNotFoundError) else "crashed"
+        meta["err"] = err_meta(kind, lab, str(e))
+        return P.sentence(kind, lab), meta
     if after and after[0] and not RUN["stopped"]:          # second-opinion: another lab checks the answer
         sink = LiveSink(RUN.get("live") or live or new_live(at))
         q = f"Question: {after[1]}\n\nAnswer given by {P.lab_name(lab)}:\n{answer}\n\nCheck this answer: say what is right, what is wrong or missing, in a few lines."
@@ -1172,9 +1180,16 @@ class Handler(BaseHTTPRequestHandler):
                 CARDS.clear()
                 answer, meta = run_chat(msgs, req.get("model", ""), at)
         except subprocess.TimeoutExpired:
-            answer = "Claude took too long (over 10 minutes) and was stopped."
+            answer = P.sentence("timeout", "claude")
+            meta["err"] = err_meta("timeout", "claude")
         except Exception as e:
-            answer = f"Claude bridge error: {e}"
+            kind = P.classify(str(e))
+            lab = META.get("lab") or "claude"
+            if kind != "other":
+                meta.update(lab=lab, labName=P.lab_name(lab), model=META.get("model", ""))
+                answer, meta["err"] = P.sentence(kind, lab), err_meta(kind, lab, str(e))
+            else:
+                answer = f"Claude bridge error: {e}"
         # The reply also goes to live.json, tagged with the message it answers
         # ("at", set by the chat). If the chat page was closed meanwhile (you left
         # it, or answered an approval from the notification), its request died

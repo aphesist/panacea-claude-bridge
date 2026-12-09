@@ -22,6 +22,9 @@ install -Dm644 "$HERE/notebook-mcp.py" "$HOME/.local/lib/panacea-claude/notebook
 install -Dm644 "$HERE/sysprofile.py" "$HOME/.local/lib/panacea-claude/sysprofile.py"
 install -Dm644 "$HERE/ctl.py" "$HOME/.local/lib/panacea-claude/ctl.py"
 install -Dm755 "$HERE/bin/panacea-ai" "$HOME/.local/bin/panacea-ai"
+# the instructions every model gets (all labs): the shipped default always at the lib path (fallback), your editable copy only if missing
+install -Dm644 "$HERE/assets/CONTEXT.md" "$HOME/.local/lib/panacea-claude/CONTEXT.default.md"
+[ -e "$CFG/panacea-ai/CONTEXT.md" ] || install -Dm644 "$HERE/assets/CONTEXT.md" "$CFG/panacea-ai/CONTEXT.md"
 # your own notes for Claude (house rules, layout): kept if you already have them
 [ -e "$CFG/panacea-claude/notes.md" ] || install -Dm600 "$HERE/notes.example.md" "$CFG/panacea-claude/notes.md"
 install -Dm644 "$HERE/assets/claude-logo.svg" "$CFG/panacea-claude/claude-logo.svg"

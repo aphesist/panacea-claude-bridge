@@ -81,8 +81,8 @@ same `text/think/tool/card` rows; the plan becomes `todos`; `approval.json` carr
 call, so the card sits where the step is; the notification reads "<Lab> wants to: ..." with app name "Panacea <Lab>"; `live.last` and the
 HTTP reply (`panacea` object) carry `lab, labName, model, switched {from,to}, err {kind,lab,labName,detail}`.
 
-**Errors.** `signedOut | badKey | credits | offline | notInstalled | other`, from: spawn failure, ACP error code `-32000` and messages,
-Codex `codexErrorInfo`, HTTP-ish text. The reply text becomes one plain sentence (`providers.sentence`) and the island builds the
+**Errors.** `signedOut | badKey | credits | offline | notInstalled | rateLimited | modelUnavailable | contextTooLong | crashed | timeout | authExpired | other`
+(`providers.KINDS`; see section 7), from: spawn failure, ACP error code `-32000` and messages, Codex `codexErrorInfo`, HTTP status + text. The reply text becomes one plain sentence (`providers.sentence`) and the island builds the
 AiErrCard from `err` (lab logo, "Gemini can't be reached"...). Claude errors the bridge recognised get the same treatment; unknown ones
 keep `Claude bridge error: ...`.
 
@@ -131,7 +131,7 @@ Nothing here was run for you. Per lab: install, sign in from **Settings > AI** (
 |---|---|---|---|
 | ChatGPT (Codex) | `npm install -g @openai/codex` | Settings > AI > ChatGPT (`codex login --device-auth`) | Uses `codex app-server`. Key mode passes `OPENAI_API_KEY`/`CODEX_API_KEY` (unverified that app-server honours env keys; account mode is the safe path). |
 | Gemini | `npm install -g @google/gemini-cli` | Settings > AI > Gemini (opens `gemini` once) | `gemini --experimental-acp`. Flag name moves between releases: if it fails, put the right argv in `providers.json`. |
-| GitHub Copilot | `npm install -g @github/copilot` | Settings > AI > Copilot (`copilot login`) | `copilot --acp` (preview). T3 notes 1.0.105 rejects stdio MCP servers from the client: then no notebook/browser tools for Copilot. |
+| GitHub Copilot | `npm install -g @github/copilot` | Settings > AI > Copilot (`copilot login`) | `copilot --acp` (preview). Its MCP servers are handed over on the command line (`--additional-mcp-config <json>`, `mcpFlag` in the lab spec; section 7), because session/new `mcpServers` was rejected by 1.0.105. |
 | Grok | beta installer (see x.ai) | Settings > AI > Grok (`grok login`) | `grok agent stdio` (beta). |
 | Any other ACP agent | its own | its own | add `{"mylab": {"name":"My lab","kind":"acp","cli":"mycli","argv":["mycli","acp"],"keyenv":["MY_KEY"]}}` to `~/.config/panacea-ai/providers.json` |
 
@@ -144,7 +144,7 @@ After the first install, restart the bridge once (`systemctl --user restart pana
 * Per-turn process spawn: ~1-2 s startup per message on other labs; no warm pool yet.
 * No message injection mid-run for other labs (the chat queues it for the next turn); no usage ring (`ctx`) for them.
 * ACP tool kinds are agent-reported; an agent that mislabels a write as `read` will not be asked. Edit paths are not canonicalised like T3's `clientPolicy.ts`.
-* OpenRouter (key only, no CLI) has no adapter yet; it needs an OpenAI-compatible API loop or an ACP agent configured for it.
+* OpenRouter is a plain HTTP adapter (section 7): text + MCP tool calls, no attachments/images, history kept in a local file (about 160 kB, oldest exchanges dropped).
 * Notifications: the bridge's text and app name carry the lab; the notification card's own animated mark (and the island pill's glow colour while a
   non-Claude lab works) were not changed (`PkNotifCard`/`IslandPill` read nothing from the bridge yet).
 * The island UI patch (v80) is lint-clean and applies byte-identically on top of the old output, but was not exercised in the running shell.
@@ -159,3 +159,32 @@ After the first install, restart the bridge once (`systemctl --user restart pana
   session/request_permission answered per policy; Codex: approvalPolicy + its approval requests. Agents that never ask before reading cannot be
   made to ask ("everything" only covers what they ask).
 - live.json gets lab/labName/model first thing in a turn; the island takes the lab from the model the message was sent with.
+
+## 7. Additions (chat patch v86)
+
+**Model names.** `bin/panacea-ai` `pretty_model()`: `gpt-5.1-codex-max` -> GPT-5.1 Codex Max, `gpt-5-mini` -> GPT-5 mini, `o4-mini` -> o4 mini,
+`codex-mini-latest` -> Codex Mini, `gpt-oss-120b` -> gpt-oss 120b. Ids are untouched (routing); only `name` is made.
+
+**OpenRouter** (`providers.OpenRouterProvider`, lab id `openrouter`, kind `openrouter`, key only). `panacea-ai key set openrouter` stores the key (keyring, service
+`panacea-ai`); `panacea-ai models openrouter` lists the public `/models` filtered to current chat models; `status` shows it keyed. Chat is `POST /chat/completions`
+with `stream: true` (SSE; `delta.content`, `delta.reasoning` -> the thinking line, `delta.tool_calls`). Tools: the same MCP servers the other labs get
+(`mcp_for_acp()`: notebook, claudezilla) are started by a small stdio MCP client (`McpClient`: initialize, tools/list, tools/call) and offered as function tools named
+`server__tool`; every call goes through the one approval policy (`policy()`), shows as a normal step/card and loops up to 14 rounds. The brief arrives as the system message;
+the conversation is kept in `~/.local/state/panacea-claude/openrouter/<session>.json`. `ask_once` (co-op panels) is a tool-less single call. HTTP 401/402/404/408/429 and
+the text of the error (context length ...) map to error kinds. The `url` in the lab spec can be overridden in `providers.json` (tests use a mock server).
+
+**Copilot MCP.** Verified against Copilot CLI 1.0.123 (`copilot help mcp`): servers are `{"mcpServers": {name: {"type": "local", "command", "args", "env": {}, "tools": ["*"]}}}`;
+`--additional-mcp-config <json|@file>` adds them for one session without touching `~/.copilot/mcp-config.json`, and `copilot --additional-mcp-config <json> mcp list` shows
+them. A lab spec with `"mcpFlag": "<flag>"` gets its servers that way (`providers.mcp_config_json`) and an empty `mcpServers` in session/new (no duplicates). Copilot's permission
+requests for those tools are answered by the same policy. Not verified live (no Copilot subscription): only that the CLI accepts the flag and lists the server.
+
+**Error cards.** `bridge.err_meta` puts `{kind, code, lab, labName, detail}` on `live.last.err` and the HTTP reply (`panacea.err`). `providers.classify` order: context too long,
+model unavailable, credits, rate limit, bad key, auth expired (token/refresh/403), signed out, offline, timeout, not installed, crashed (process ended, protocol/parse error,
+"no output from claude"), other. Claude's CLI errors, a missing CLI (ENOENT) and timeouts go through the same function. The chat's `errCard()` (chat-patch.py, AiErrCard)
+words each kind as the lab: "Grok is rate limited", "Gemini doesn't have that model", "This chat is too long for Claude", "Codex stopped unexpectedly", "OpenRouter took too long",
+"Copilot needs you to sign in again". Fix buttons: sign in again, try again (puts the last message back), pick a model (opens the model menu), open AI settings.
+
+**CONTEXT.md.** `~/.config/panacea-ai/CONTEXT.md` (default shipped as `assets/CONTEXT.md`; install.sh copies it only if missing and always refreshes
+`~/.local/lib/panacea-claude/CONTEXT.default.md` as the fallback) replaces the old `SYSTEM` string. Claude gets `context() + browser note + notebook + profile` in
+`--append-system-prompt`; other labs get the same `context()` inside `<instructions>` (new session or lab switch). `context()` strips `<!-- -->` comments and adds one line:
+"This turn you are <Lab> (<model>)." The notebook prompt was cut to the mechanics (path, how to edit, size) so nothing is said twice.

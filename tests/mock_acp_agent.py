@@ -10,6 +10,9 @@
 import json, os, sys, time, threading
 
 NAME, SESS, MODEL, CANCEL = os.environ.get("MOCK_NAME", "mock"), {}, {}, threading.Event()
+def log(line):
+    with open(os.environ.get("MOCK_LOG", "/dev/null"), "a") as f: f.write(line + "\n")
+log("argv " + json.dumps(sys.argv[1:]))
 def send(o): sys.stdout.write(json.dumps({"jsonrpc": "2.0", **o}) + "\n"); sys.stdout.flush()
 def upd(sid, u): send({"method": "session/update", "params": {"sessionId": sid, "update": u}})
 WAIT = {}
@@ -30,6 +33,14 @@ def prompt(i, p):
     if "quota" in low.split("(new message:)")[-1]:
         return send({"id": i, "error": {"code": -32603, "message": "Quota exceeded: out of credits"}})
     tail = text.split("(New message:)")[-1].strip()
+    ERR = {"ratelimit": (-32603, "Rate limit exceeded (429): too many requests"), "ctxlong": (-32603, "prompt is too long: exceeds the maximum context length"),
+           "nomodel": (-32602, "Model gemini-9 not found or not available on your plan"), "tokenexp": (-32603, "OAuth token expired and the refresh failed"),
+           "tooslow": (-32603, "request timed out after 60s")}
+    for k, (c, msg) in ERR.items():
+        if k in tail.split():
+            return send({"id": i, "error": {"code": c, "message": msg}})
+    if "crash" in tail.split():
+        sys.stderr.write("panic: boom\n"); sys.stderr.flush(); os._exit(3)
     if "slow" in tail:
         upd(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "working..."}})
         CANCEL.wait(30)
@@ -105,6 +116,7 @@ for line in sys.stdin:
         with open(os.environ.get("MOCK_LOG", "/dev/null"), "a") as f: f.write("authenticate " + p.get("methodId", "") + "\n")
         send({"id": i, "result": {}})
     elif meth == "session/new":
+        log("session/new mcpServers=" + json.dumps([x.get("name") for x in p.get("mcpServers") or []]))
         sid = "s-%s-%d" % (NAME, int(time.time() * 1000)); SESS[sid] = 1
         send({"id": i, "result": {"sessionId": sid}})
     elif meth == "session/load":

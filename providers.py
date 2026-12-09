@@ -5,9 +5,11 @@
   acp      Agent Client Protocol (JSON-RPC over stdio): Gemini CLI, Copilot CLI, Grok, anything with an ACP mode,
            or any command listed in ~/.config/panacea-ai/providers.json.
   codex    `codex app-server` (JSON-RPC lite over stdio), as T3 Code drives Codex.
+  openrouter  OpenRouter's OpenAI-compatible HTTP API (key only, no CLI): streamed text + tool calls through our MCP servers.
 
 Every adapter speaks to the bridge through a Sink (what the chat shows: text, tool rows, plan, approval cards)
-and fails with ProviderError(kind, lab), kind in signedOut | badKey | credits | offline | notInstalled | other.
+and fails with ProviderError(kind, lab), kind in KINDS (signedOut, badKey, credits, offline, notInstalled, rateLimited,
+modelUnavailable, contextTooLong, crashed, timeout, authExpired, other).
 Design notes and the T3 Code references: docs/PROVIDERS.md.
 """
 import fnmatch, json, os, pathlib, re, shutil, subprocess, threading, time
@@ -24,20 +26,41 @@ LABS = {
                 "keyenv": ["OPENAI_API_KEY", "CODEX_API_KEY"]},
     "gemini":  {"name": "Gemini", "kind": "acp", "cli": "gemini", "argv": ["gemini", "--experimental-acp"],
                 "keyenv": ["GEMINI_API_KEY"]},
-    "copilot": {"name": "GitHub Copilot", "kind": "acp", "cli": "copilot", "argv": ["copilot", "--acp"], "keyenv": []},
+    "copilot": {"name": "GitHub Copilot", "kind": "acp", "cli": "copilot", "argv": ["copilot", "--acp"], "keyenv": [],
+                "mcpFlag": "--additional-mcp-config"},   # Copilot takes its MCP servers as JSON on the command line (see mcp_config_json)
     "grok":    {"name": "Grok", "kind": "acp", "cli": "grok", "argv": ["grok", "agent", "stdio"],
                 "keyenv": ["XAI_API_KEY", "GROK_API_KEY"]},
+    # no CLI: the bridge itself talks to OpenRouter's OpenAI-compatible API with the key from the keyring (key only)
+    "openrouter": {"name": "OpenRouter", "kind": "openrouter", "cli": None, "url": "https://openrouter.ai/api/v1",
+                   "keyenv": ["OPENROUTER_API_KEY"]},
 }
 
 
 def labs():
     out = {k: dict(v) for k, v in LABS.items()}
+    # Gemini 4 (Neon, Carbon, Hydrogen, and the rest of the plan) is served by the Antigravity CLI.
+    # `gemini --experimental-acp` neither lists nor runs those models. An entry in providers.json still wins.
+    if shutil.which("agy"):
+        out["gemini"]["cli"] = "agy"
+        out["gemini"]["argv"] = ["agy", "acp"]
     try:
         for k, v in json.loads((CONF / "providers.json").read_text()).items():
             out.setdefault(k, {}).update(v)
     except (OSError, ValueError, AttributeError):
         pass
     return out
+
+
+def mcp_config_json(servers):
+    """ACP-style server list [{name, command, args, env:[{name,value}]}] -> Copilot CLI's mcp-config shape (the value of
+    `--additional-mcp-config`, which augments ~/.copilot/mcp-config.json for one session and touches no file):
+    {"mcpServers": {name: {"type": "local", "command", "args", "env": {k: v}, "tools": ["*"]}}}"""
+    out = {}
+    for sv in servers or []:
+        out[sv["name"]] = {"type": "local", "command": sv["command"], "args": list(sv.get("args") or []),
+                           "env": {e["name"]: str(e["value"]) for e in sv.get("env") or [] if isinstance(e, dict) and "name" in e},
+                           "tools": ["*"]}
+    return json.dumps({"mcpServers": out}, ensure_ascii=False)
 
 
 def split_model(m):
@@ -61,30 +84,63 @@ class ProviderError(Exception):
         self.kind, self.lab, self.detail = kind, lab, str(detail)[:400]
 
 
+KINDS = ("signedOut", "badKey", "credits", "offline", "notInstalled", "rateLimited", "modelUnavailable", "contextTooLong",
+         "crashed", "timeout", "authExpired", "other")
+
+
 def classify(text, mode="account", code=None):
-    """An error message from a CLI/agent -> signedOut | badKey | credits | offline | other."""
+    """An error message from a CLI/agent/API -> one of KINDS (the island shows a card per kind). Order matters: the most
+    specific signals first (a context-length 400 or a missing model beats a generic 4xx), the vague ones (crash) last."""
     s = str(text or "").lower()
-    if re.search(r"credit|billing|balance|quota|insufficient|rate.?limit|usage.?limit|resource.?exhausted|\b402\b|\b429\b|too many requests", s):
+    if re.search(r"context.{0,24}(length|window|limit)|maximum context|prompt is too long|too many tokens|token limit|input is too long|"
+                 r"exceeds? the (model|context|maximum)|context_length_exceeded|request too large|payload too large|\b413\b", s):
+        return "contextTooLong"
+    if re.search(r"model.{0,60}(not (found|available|supported|exist)|does not exist|unavailable|not allowed|may not exist|not have access|no access|not enabled)|"
+                 r"(unknown|invalid|unsupported|unrecognized) model|model_not_found|no access to .{0,30}model|not available (on|in|for) your (plan|account|tier)|"
+                 r"not (included )?in your (plan|subscription)|upgrade .{0,30}(plan|model)|no endpoints found", s):
+        return "modelUnavailable"
+    rate = re.search(r"rate.?limit|\b429\b|too many requests|resource.?exhausted|overloaded|\b529\b|per minute|requests per", s)
+    if re.search(r"credit|billing|balance|quota|insufficient|usage.?limit|hit your limit|\b402\b|payment required", s) \
+            and not (rate and re.search(r"per minute|retry (in|after)|try again|requests per", s)):
         return "credits"
-    if re.search(r"invalid[ _-]?(api[ _-]?)?key|incorrect api key|api key (not valid|is invalid|invalid)|invalid_api_key|api_key_invalid|\b403\b|permission.?denied", s) \
-            or (mode == "key" and re.search(r"unauthori[sz]ed|\b401\b|authenticat", s)):
+    if rate:
+        return "rateLimited"
+    if re.search(r"invalid[ _-]?(api[ _-]?)?key|incorrect api key|api key (not valid|is invalid|invalid)|invalid_api_key|api_key_invalid", s) \
+            or (mode == "key" and re.search(r"unauthori[sz]ed|\b40[13]\b|authenticat|permission.?denied|forbidden", s)):
         return "badKey" if mode == "key" else "signedOut"
+    if re.search(r"token.{0,40}(expired|revoked|refresh)|refresh.?token|invalid_grant|session (ended|expired)|(credentials?|login|sign.?in) (has |have )?expired|"
+                 r"expired.{0,20}(token|session|credentials?)|re-?authenticate|reauth|permission.?denied|forbidden|\b403\b", s):
+        return "authExpired"
     if code == -32000 or re.search(r"not (logged|signed) in|unauthenticated|auth(entication)?[ _-]?required|login required|please (log|sign) ?in|"
-                                   r"no credentials|\b401\b|unauthori[sz]ed|token.*(expired|revoked|invalid)|run .*(login|auth)|sign in|log in|oauth|session (ended|expired)", s):
+                                   r"no credentials|\b401\b|unauthori[sz]ed|run .*(login|auth)|sign in|log in|oauth", s):
         return "signedOut"
-    if re.search(r"enotfound|econnrefused|econnreset|network|offline|timed out|timeout|unreachable|fetch failed|getaddrinfo|dns|connection (failed|refused|reset)|"
-                 r"httpconnectionfailed|responsestream|no output from", s):
+    if re.search(r"enotfound|econnrefused|econnreset|network|offline|unreachable|fetch failed|getaddrinfo|\bdns\b|connection (failed|refused|reset)|"
+                 r"httpconnectionfailed|responsestream|no route to host|ehostunreach|\b50[234]\b", s):
         return "offline"
+    if re.search(r"timed out|timeout|etimedout|deadline exceeded|took too long|did not respond", s):
+        return "timeout"
+    if re.search(r"enoent|command not found|no such file or directory|is not installed|not installed", s):
+        return "notInstalled"
+    if re.search(r"process ended|exited|crash|segfault|sigsegv|sigkill|killed|panic|traceback|unhandled|protocol|invalid json|parse error|"
+                 r"unexpected (end|token|eof)|internal error|no output from|\b500\b|broken pipe|-3260[0-3]\b", s):
+        return "crashed"
     return "other"
 
 
 def sentence(kind, lab):
+    """The one plain sentence for a failed turn (the chat card has its own, shorter wording; this is the reply text / journal)."""
     n = lab_name(lab)
     return {"signedOut": f"{n} is signed out. Sign in again from Settings > AI.",
             "badKey": f"The {n} key was rejected. Check it in Settings > AI.",
             "credits": f"{n} is out of credits or over its limit.",
             "offline": f"{n} can't be reached. It works again when you're back online.",
-            "notInstalled": f"{n} isn't installed. Install it from Settings > AI."}.get(kind, "")
+            "notInstalled": f"{n} isn't installed. Install it from Settings > AI.",
+            "rateLimited": f"{n} is rate limited. Wait a minute and try again.",
+            "modelUnavailable": f"{n} doesn't offer that model on your plan. Pick another model.",
+            "contextTooLong": f"This chat is too long for that {n} model. Switch to one with more room.",
+            "crashed": f"{n} stopped unexpectedly. Try again.",
+            "timeout": f"{n} took too long to answer. Try again.",
+            "authExpired": f"{n}'s sign-in expired. Sign in again from Settings > AI."}.get(kind, "")
 
 
 # ----------------------------------------------------------------- prefs, status, credentials
@@ -265,7 +321,7 @@ class Rpc:
         self._send({"id": rid, "method": method, "params": params})
         if not ev.wait(timeout):
             self.pending.pop(rid, None)
-            raise ProviderError("offline", self.lab, f"{method} timed out")
+            raise ProviderError("timeout", self.lab, f"{method} timed out")
         self.pending.pop(rid, None)
         if "error" in box:
             e = box["error"] or {}
@@ -642,14 +698,18 @@ class AcpProvider:
         self.sink, self.model, self.final_parts, self.think = sink, model, [], ""
         env = {**os.environ, **(self.spec.get("env") or {}), **cred_env(self.lab, self.cred, self.spec)}
         try:
-            self.rpc = Rpc(self.spec["argv"], env, str(cwd or HOME), self.lab, self._request, self._notify)
+            argv, servers = list(self.spec["argv"]), mcp or []
+            if self.spec.get("mcpFlag") and servers:
+                # this CLI wants its MCP servers on the command line (Copilot: --additional-mcp-config <json>), not in session/new
+                argv += [self.spec["mcpFlag"], mcp_config_json(servers)]
+                servers = []
+            self.rpc = Rpc(argv, env, str(cwd or HOME), self.lab, self._request, self._notify)
             ini = self.rpc.call("initialize", {"protocolVersion": 1, "clientCapabilities": {
                 "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
                 "clientInfo": {"name": "panacea-island", "title": "Panacea island chat", "version": "1"}}, timeout=45)
             methods = ini.get("authMethods") or []
             if methods:
                 self._authenticate(methods)
-            servers = mcp or []
             can_load = bool((ini.get("agentCapabilities") or {}).get("loadSession"))
             sid, fresh = None, True
             if sess and can_load:
@@ -826,7 +886,9 @@ class CodexProvider:
                 info = self.err[1]
                 key = info if isinstance(info, str) else (next(iter(info)) if isinstance(info, dict) and info else "")
                 kind = {"unauthorized": "signedOut", "usageLimitExceeded": "credits", "httpConnectionFailed": "offline",
-                        "responseStreamConnectionFailed": "offline"}.get(key) or classify(self.err[0], self.cred)
+                        "responseStreamConnectionFailed": "offline", "contextWindowExceeded": "contextTooLong",
+                        "serverOverloaded": "rateLimited", "internalServerError": "crashed",
+                        "responseTooManyFailedAttempts": "offline"}.get(key) or classify(self.err[0], self.cred)
                 raise ProviderError(kind, self.lab, self.err[0])
             if self.rpc.dead and not self.done.is_set():
                 raise ProviderError(classify(" ".join(self.rpc.err_tail), self.cred), self.lab, " ".join(self.rpc.err_tail[-3:]))
@@ -855,6 +917,267 @@ class CodexProvider:
         return reply or sink.text()
 
 
+# ----------------------------------------------------------------- OpenRouter (OpenAI-compatible HTTP API, key only)
+class _HttpProc:
+    """Stands in for a child process so the stop button (bridge.interrupt) can treat an HTTP turn like any other run."""
+    def __init__(self, owner):
+        self.owner = owner
+    def poll(self):
+        return None if self.owner.running else 0
+    def send_signal(self, sig):
+        pass
+    def kill(self):
+        self.owner.cancel()
+
+
+class McpClient:
+    """A minimal MCP client over stdio (initialize, tools/list, tools/call): how a model without its own agent loop
+    gets the island's MCP tools (notebook, browser). Servers are given as in ACP session/new: {name, command, args, env[]}."""
+    def __init__(self, spec, lab):
+        self.name, self.tools = spec["name"], []
+        env = {**os.environ, **{e["name"]: e["value"] for e in spec.get("env") or [] if isinstance(e, dict)}}
+        self.rpc = Rpc([spec["command"], *spec.get("args", [])], env, str(HOME), lab, self._refuse, lambda m, p: None)
+        self.rpc.call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                     "clientInfo": {"name": "panacea-island", "version": "1"}}, timeout=45)
+        self.rpc.notify("notifications/initialized")
+        self.tools = (self.rpc.call("tools/list", {}, timeout=45).get("tools") or [])
+
+    @staticmethod
+    def _refuse(method, params):
+        raise RpcError(-32601, "not supported: " + method)
+
+    def call(self, tool, args, timeout=300):
+        r = self.rpc.call("tools/call", {"name": tool, "arguments": args or {}}, timeout=timeout)
+        out = "".join(c.get("text", "") for c in r.get("content") or [] if isinstance(c, dict) and c.get("type") == "text")
+        return out or json.dumps(r.get("structuredContent") or "", ensure_ascii=False), bool(r.get("isError"))
+
+    def close(self):
+        self.rpc.close()
+
+
+def _http_kind(status, text):
+    """HTTP status + the API's message -> a ProviderError kind."""
+    k = {401: "badKey", 402: "credits", 404: "modelUnavailable", 408: "timeout", 429: "rateLimited"}.get(status)
+    c = classify(f"HTTP {status} {text}", "key")
+    return c if c in ("contextTooLong", "modelUnavailable", "credits", "rateLimited") else (k or c)
+
+
+class OpenRouterProvider:
+    """Chat through OpenRouter's /chat/completions (streaming SSE). The conversation is kept in a local file (there is no
+    CLI session); the island's MCP tools are offered as function tools and run through the same approval policy as every lab.
+    Text and tool calls; no images/attachments beyond what the prompt says."""
+    MAX_ROUNDS, HIST_CHARS = 14, 160000
+
+    def __init__(self, lab, spec, cred="key"):
+        self.lab, self.spec, self.cred = lab, spec, "key"
+        self.sink, self.ab, self.cancelled, self.running, self.resp = None, abilities(), False, False, None
+        self.rpc = type("R", (), {})()
+        self.rpc.proc = _HttpProc(self)
+        self.dir = HOME / ".local/state/panacea-claude/openrouter"
+
+    # --- the history file
+    def _load(self, sess):
+        try:
+            d = json.loads((self.dir / (re.sub(r"[^A-Za-z0-9_-]", "", str(sess)) + ".json")).read_text())
+            return d if isinstance(d.get("messages"), list) else {"system": "", "messages": []}
+        except (OSError, ValueError, AttributeError):
+            return {"system": "", "messages": []}
+
+    def _save(self, sid, d):
+        msgs = d["messages"]
+        while len(json.dumps(msgs)) > self.HIST_CHARS and len(msgs) > 2:    # forget the oldest exchange, at a user message
+            i = next((n for n in range(1, len(msgs)) if msgs[n].get("role") == "user"), None)
+            if i is None:
+                break
+            del msgs[:i]
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.dir / (sid + ".tmp")
+            tmp.write_text(json.dumps(d, ensure_ascii=False))
+            os.replace(tmp, self.dir / (sid + ".json"))
+        except OSError:
+            pass
+
+    # --- one streamed completion -> (text, tool_calls, finish_reason)
+    def _complete(self, model, messages, tools, on_text, on_think):
+        import urllib.request, urllib.error
+        key = key_of(self.lab)
+        if not key:
+            raise ProviderError("badKey", self.lab, "key missing from the keyring")
+        body = {"model": model or "openrouter/auto", "messages": messages, "stream": True}
+        if tools:
+            body["tools"] = tools
+        req = urllib.request.Request(self.spec["url"].rstrip("/") + "/chat/completions", data=json.dumps(body).encode(), method="POST",
+                                     headers={"Authorization": "Bearer " + key, "Content-Type": "application/json",
+                                              "X-Title": "Panacea island chat", "User-Agent": "panacea-island"})
+        try:
+            self.resp = urllib.request.urlopen(req, timeout=120)
+        except urllib.error.HTTPError as e:
+            try:
+                d = json.loads(e.read().decode("utf-8", "replace"))
+                msg = (d.get("error") or {}).get("message") if isinstance(d.get("error"), dict) else str(d.get("error") or d)
+            except (ValueError, OSError):
+                msg = e.reason
+            raise ProviderError(_http_kind(e.code, msg or ""), self.lab, f"HTTP {e.code} {msg}")
+        except (urllib.error.URLError, OSError) as e:
+            raise ProviderError(classify(str(e)) if classify(str(e)) in ("timeout", "offline") else "offline", self.lab, str(e))
+        text, calls, finish = "", {}, ""
+        try:
+            for raw in self.resp:
+                if self.cancelled or self.sink.stopped:
+                    break
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue                                    # ": OPENROUTER PROCESSING" keep-alives
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    ch = json.loads(data)
+                except ValueError:
+                    continue
+                if ch.get("error"):
+                    e = ch["error"] if isinstance(ch["error"], dict) else {"message": str(ch["error"])}
+                    raise ProviderError(_http_kind(int(e.get("code") or 0) if str(e.get("code") or "").isdigit() else 0, e.get("message", "")), self.lab, str(e.get("message", "")))
+                for c in ch.get("choices") or []:
+                    dl = c.get("delta") or {}
+                    if dl.get("reasoning"):
+                        on_think(dl["reasoning"])
+                    if dl.get("content"):
+                        text += dl["content"]
+                        on_text(text)
+                    for tc in dl.get("tool_calls") or []:
+                        t = calls.setdefault(tc.get("index", 0), {"id": "", "name": "", "args": ""})
+                        t["id"] = tc.get("id") or t["id"]
+                        f = tc.get("function") or {}
+                        t["name"] = f.get("name") or t["name"]
+                        t["args"] += f.get("arguments") or ""
+                    finish = c.get("finish_reason") or finish
+        except (OSError, ValueError) as e:
+            if not (self.cancelled or self.sink.stopped):
+                raise ProviderError("offline", self.lab, str(e))
+        finally:
+            try:
+                self.resp.close()
+            except OSError:
+                pass
+        return text, [calls[i] for i in sorted(calls)], finish
+
+    # --- tools
+    def _start_tools(self, mcp):
+        """-> (function tools for the API, {exposed name: (client, tool name, internal name)})"""
+        tools, route = [], {}
+        for spec in mcp or []:
+            try:
+                cl = McpClient(spec, self.lab)
+            except Exception:
+                continue                                        # one broken server must not stop the chat
+            self.clients.append(cl)
+            for t in cl.tools:
+                exposed = re.sub(r"[^A-Za-z0-9_-]", "_", f"{cl.name}__{t.get('name')}")[:64]
+                route[exposed] = (cl, t.get("name"), f"mcp__{cl.name}__{t.get('name')}")
+                tools.append({"type": "function", "function": {"name": exposed, "description": str(t.get("description") or "")[:900],
+                              "parameters": t.get("inputSchema") or {"type": "object", "properties": {}}}})
+        return tools, route
+
+    def _run_tool(self, call, route):
+        name = call["name"]
+        cl, tool, internal = route.get(name, (None, name, name))
+        try:
+            args = json.loads(call["args"] or "{}")
+            if not isinstance(args, dict):
+                args = {}
+        except ValueError:
+            args = {}
+        tid = call["id"] or ("or-" + str(time.time()))
+        self.sink.tool_call(tid, internal, args, tool)
+        if cl is None:
+            self.sink.tool_done(tid, "unknown tool", True)
+            return "Error: unknown tool"
+        verdict = policy(self.ab, internal, args, tool)
+        if verdict == "ask":
+            verdict = "allow" if self.sink.approve(internal, args, tid, "") == "allow" else "deny"
+        if verdict != "allow" or self.sink.stopped:
+            self.sink.tool_done(tid, "refused", True)
+            return "The owner declined this action. Do not retry it; say so and stop."
+        try:
+            out, bad = cl.call(tool, args)
+        except (RpcError, ProviderError) as e:
+            out, bad = f"Error: {getattr(e, 'message', e)}", True
+        self.sink.tool_done(tid, out[:800], bad)
+        return out[:12000]
+
+    # --- a turn
+    def run_turn(self, prompt, model, sess, sink, mcp=None, cwd=None):
+        self.sink, self.cancelled, self.running, self.clients = sink, False, True, []
+        try:
+            d = self._load(sess) if sess else {"system": "", "messages": []}
+            sid = sess if sess and (self.dir / (re.sub(r"[^A-Za-z0-9_-]", "", str(sess)) + ".json")).exists() else "or-%d" % int(time.time() * 1000)
+            m = re.match(r"<instructions>\n(.*?)\n</instructions>\n\n(.*)$", prompt, re.S)
+            if m:                                               # the brief becomes the system message
+                d["system"], prompt = m.group(1), m.group(2)
+            msgs = d["messages"]
+            msgs.append({"role": "user", "content": prompt})
+            tools, route = self._start_tools(mcp)
+            final = ""
+            for _ in range(self.MAX_ROUNDS):
+                api = ([{"role": "system", "content": d["system"]}] if d["system"] else []) + msgs
+                text, calls, finish = self._complete(model if model not in ("default", self.lab) else "", api, tools,
+                                                     sink.say, lambda t: sink.think(t))
+                if self.cancelled or sink.stopped:
+                    self._save(sid, d)
+                    return "Stopped.", sid
+                sink.say_end()
+                if not calls:
+                    msgs.append({"role": "assistant", "content": text})
+                    final = text.strip()
+                    if finish == "length" and not final:
+                        raise ProviderError("contextTooLong", self.lab, "the answer hit the model's length limit")
+                    break
+                msgs.append({"role": "assistant", "content": text or None, "tool_calls": [
+                    {"id": c["id"] or "call_%d" % i, "type": "function", "function": {"name": c["name"], "arguments": c["args"] or "{}"}}
+                    for i, c in enumerate(calls)]})
+                for i, c in enumerate(calls):
+                    c["id"] = c["id"] or "call_%d" % i
+                    msgs.append({"role": "tool", "tool_call_id": c["id"], "content": self._run_tool(c, route)})
+            else:
+                final = "I stopped after too many tool steps; say \"continue\" to carry on."
+                msgs.append({"role": "assistant", "content": final})
+            self._save(sid, d)
+            return final, sid
+        except Exception as e:
+            if self.sink.stopped:
+                return "Stopped.", sess
+            raise fail(self.lab, e, "key")
+        finally:
+            self.running = False
+            for cl in getattr(self, "clients", []):
+                try:
+                    cl.close()
+                except Exception:
+                    pass
+
+    def cancel(self):
+        self.cancelled = True
+        try:
+            if self.resp:
+                self.resp.close()
+        except OSError:
+            pass
+
+    def ask_once(self, prompt, model, system=""):
+        self.sink, self.running, self.clients = NullSink(), True, []
+        try:
+            text, _, _ = self._complete(model if model not in ("default", self.lab) else "",
+                                        ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}],
+                                        None, lambda t: None, lambda t: None)
+            return text.strip()
+        except Exception as e:
+            raise fail(self.lab, e, "key")
+        finally:
+            self.running = False
+
+
 # ----------------------------------------------------------------- Claude, for sub-turns only
 class ClaudeSub:
     """One-shot Claude for co-op skills: no tools, no session saved, nothing in the owner's history."""
@@ -871,8 +1194,12 @@ class ClaudeSub:
             env.update(cred_env("claude", "key"))
         try:
             r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=300, env=env, cwd=str(HOME))
-        except (OSError, subprocess.TimeoutExpired) as e:
-            raise ProviderError("offline", "claude", str(e))
+        except subprocess.TimeoutExpired as e:
+            raise ProviderError("timeout", "claude", str(e))
+        except FileNotFoundError as e:
+            raise ProviderError("notInstalled", "claude", str(e))
+        except OSError as e:
+            raise ProviderError("crashed", "claude", str(e))
         try:
             d = json.loads(r.stdout)
         except ValueError:
@@ -886,7 +1213,7 @@ def make(lab, cred="account"):
     spec = labs().get(lab)
     if not spec:
         raise ProviderError("other", lab, "unknown lab")
-    cls = {"acp": AcpProvider, "codex": CodexProvider, "claude": ClaudeSub}.get(spec.get("kind"))
+    cls = {"acp": AcpProvider, "codex": CodexProvider, "claude": ClaudeSub, "openrouter": OpenRouterProvider}.get(spec.get("kind"))
     if not cls:
         raise ProviderError("other", lab, "unknown provider kind")
     return cls(lab, spec, cred)
